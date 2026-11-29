@@ -4,6 +4,8 @@
 
 ## 系统分层
 
+准备改动时，按目标行为查主责层和源码入口。字段采集、写权就绪、部分字段回写及发送积压各有跨层判定实例。[改动前的架构归属](decisions/engine-boundary.md#改动前确认归属)
+
 ```mermaid
 flowchart TD
     G["Godot 场景与原生 GDExtension"] --> S["ScriptGame · 玩法绑定、同步游标、方法调用"]

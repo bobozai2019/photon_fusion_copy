@@ -13,6 +13,7 @@
 
 ## 工程边界
 
+- 实施任何改动前，必须在当前任务说明或对话中确认主责层、预计修改的源码或资源、涉及的其他层及验证入口。跨层改动逐项写明分工，定位变化时先更新归属再改。[架构归属与判定实例](docs/decisions/engine-boundary.md#改动前确认归属)
 - 跨端可见的承诺进入 `docs/specs/`。原版二进制布局归 `research/fusion/`。自研接口和取舍归 `docs/decisions/`。同一能力沿用同一个标识以便互相追溯。
 - `core/` 可独立构建和验证，包含状态、会话和传输接口。TCP、Direct 等传输实现在 `network/`。各引擎的对象访问和生命周期归 `engineplatform/`。联机只支持同引擎房间，Godot、Unity 和 Cocos2d-x 各自在 Windows x64 用本引擎的房主和客人验收。[同步范围](docs/specs/game-session.md#同引擎客户端同步)
 - 逐项贯通真实调用入口。跨端使用约定的对象和字段身份，具体取值、设置和回调进入本地绑定。
