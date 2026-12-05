@@ -5,6 +5,7 @@ const KeyTwo = preload("res://key_two.tscn")
 const Transaction = preload("res://transaction.tscn")
 const Server = preload("res://server.tscn")
 const Spatial = preload("res://spatial.tscn")
+const InvalidInteger = preload("res://invalid_integer.tscn")
 const SpatialPosition = preload("res://spatial_position.tscn")
 const Reference = preload("res://reference.tscn")
 const Fragile = preload("res://fragile.tscn")
@@ -45,7 +46,12 @@ func _run() -> void:
     var lifecycle := role.begins_with("lifecycle")
     var detached := role.begins_with("authority_detach")
     var catalog: Array[PackedScene] = []
-    if denial or cancellation: catalog.assign([Orb])
+    if role.begins_with("invalid_integer"): catalog.assign([InvalidInteger])
+    elif role.begins_with("coordinates"):
+        var dimension := role.get_slice("_", 1)
+        catalog.assign([load("res://local_%s.tscn" % dimension), load("res://world_%s.tscn" % dimension)])
+    elif role.begins_with("cadence"): catalog.assign([Orb, Other])
+    elif denial or cancellation: catalog.assign([Orb])
     elif detached: catalog.assign([Transaction])
     elif simulation: catalog.assign([Server, Spatial, SpatialPosition])
     elif lifecycle: catalog.assign([Reference, Other, Fragile, SetterReject, SignalReject, DetachingProxy])
@@ -73,7 +79,13 @@ func _run() -> void:
         _finish(role)
         return
     if host: _touch(args[2].path_join("host.ready"))
-    if denial:
+    if role.begins_with("invalid_integer"):
+        await _invalid_integer(host)
+    elif role.begins_with("cadence"):
+        await _cadence(host)
+    elif role.begins_with("coordinates"):
+        await _coordinates(host)
+    elif denial:
         if not host: await _denial()
     elif cancellation:
         if host: await _cancel_host()
@@ -97,7 +109,18 @@ func _run() -> void:
     _finish(role)
 
 func _configure(catalog: Array[PackedScene]) -> void:
-    _pool = Node.new()
+    if role.begins_with("coordinates_2d"):
+        var parent := Node2D.new()
+        parent.position.x = 100 if role.ends_with("host") else -100
+        parent.rotation = 0.5 if role.ends_with("host") else -0.5
+        _pool = parent
+    elif role.begins_with("coordinates_3d"):
+        var parent := Node3D.new()
+        parent.position.x = 100 if role.ends_with("host") else -100
+        parent.rotation.z = 0.5 if role.ends_with("host") else -0.5
+        _pool = parent
+    else:
+        _pool = Node.new()
     root.add_child(_pool)
     primary = NetcodeSpawner.new()
     primary.spawnable_scenes = catalog
@@ -125,6 +148,71 @@ func _configure(catalog: Array[PackedScene]) -> void:
             _spawn_errors += 1
         else:
             check(false, reason))
+
+func _cadence(host: bool) -> void:
+    var local_actor := primary.spawn(Orb if host else Other)
+    check(is_instance_valid(local_actor), "spawn local writer")
+    var sync: NetcodeSharedReplicator = local_actor.get_node("Sync")
+    var remote_name := "other" if host else "orb"
+    if not await wait_for(func(): return sync.is_write_ready() and _actors.has(remote_name), "both writers bound"): return
+    var remote: Node = _actors[remote_name]
+    var seen := {}
+    remote.value_written = func(value: int): seen[value] = true
+    var counts := PackedInt32Array()
+    var local_step := "host_step" if host else "guest_step"
+    var peer_step := "guest_step" if host else "host_step"
+    for phase in 2:
+        sync.update_interval = 1 if phase == 0 else 8
+        seen.clear()
+        _step(local_step, phase * 2 + 1)
+        if not await _wait_step(peer_step, phase * 2 + 1): return
+        for tick in range(1, 61):
+            local_actor.value = phase * 100 + tick
+            await physics_frame
+        if not await wait_for(func(): return remote.value == phase * 100 + 60, "last object value arrived"): return
+        counts.append(seen.size())
+        _step(local_step, phase * 2 + 2)
+        if not await _wait_step(peer_step, phase * 2 + 2): return
+    # The guest must observe the host's room-property echo before leaving.
+    if not host and not await _wait_step(local_step, 4): return
+    check(counts[1] > 0 and counts[0] > 2 * counts[1], "slower object sends reduce distinct received states")
+    print("NATIVE cadence ", role, " received=", counts)
+
+func _coordinates(host: bool) -> void:
+    var dimension := role.get_slice("_", 1)
+    if host:
+        var local_actor := primary.spawn(primary.spawnable_scenes[0])
+        var world_actor := primary.spawn(primary.spawnable_scenes[1])
+        if not local_actor or not world_actor:
+            check(false, "spawn transformed roots")
+            return
+        if not await _wait_step("guest_step", 1): return
+        world_actor.global_position.x += 100
+        local_actor.position.x += 100
+        await _wait_step("guest_step", 2)
+        return
+    if not await wait_for(func(): return _actors.size() == 2, "coordinate baselines"): return
+    var local_actor: Node = _actors["local_" + dimension]
+    var world_actor: Node = _actors["world_" + dimension]
+    check(is_zero_approx(local_actor.position.x) and is_equal_approx(world_actor.global_position.x, 100.0),
+        "local and world position baselines with different parents")
+    var angle: float = world_actor.global_rotation if dimension == "2d" else world_actor.global_rotation.z
+    check(is_equal_approx(angle, 0.5), "world rotation baseline")
+    _step("guest_step", 1)
+    if not await wait_for(func(): return world_actor.global_position.x > 100.01, "world delta received"): return
+    var before: float = world_actor.global_position.x
+    await physics_frame
+    var after: float = world_actor.global_position.x
+    var expected := 200.0 - (200.0 - before) * exp(-1.0 / (Engine.physics_ticks_per_second * 0.5))
+    # The first physics-frame signal can precede the next internal update.
+    if is_equal_approx(before, after):
+        await physics_frame
+        after = world_actor.global_position.x
+    check(absf(after - expected) < 0.02, "object-specific exponential decay")
+    if not await wait_for(func(): return (absf(world_actor.global_position.x - 200) < 0.5 and
+        absf(local_actor.position.x - 100) < 0.5), "continued local and world updates"): return
+    _step("guest_step", 2)
+    await _wait_step("guest_step", 2)
 
 func _lifecycle_host() -> void:
     check(primary.spawn(null, func(_sync, actor): actor.set_meta("reject_mount", true)) == null, "ready cancellation rolls back")
@@ -360,6 +448,7 @@ func _shared_guest() -> void:
     var one: Node = _actors.key_one
     var two: Node = _actors.key_two
     var sync: NetcodeSharedReplicator = actor.get_node("Sync")
+    sync.replication_config.property_sync_intervals = {^":trail": 3}
     sync.authority_requested.connect(func(requester: int, source: Object):
         check(requester == 1 and source == sync and sync.answer_authority(requester, false),
             "deferred explicit answer receives source object"),
@@ -383,8 +472,15 @@ func _shared_guest() -> void:
     one.trail = PackedFloat32Array([99.0])
     _step("proxy_guest", 3)
     var keyed_sync := one.get_node("Sync") as NetcodeSharedReplicator
+    var baseline_setter_seen := [false]
+    one.value_written = func(_value: int):
+        if keyed_sync.has_authority():
+            baseline_setter_seen[0] = true
+            check(not keyed_sync.is_write_ready(), "writer stays unready during baseline setters")
     check(keyed_sync.want_authority(true), "change-only observer requests write authority")
     if not await wait_for(keyed_sync.is_write_ready, "change-only observer applies writer baseline"): return
+    check(baseline_setter_seen[0], "observed setter during writer handoff")
+    one.value_written = Callable()
     check(one.trail == PackedFloat32Array([7.0]), "writer baseline replaces the former proxy's local edit")
     one.value = GUEST_SIGNED_VALUE
     if not await wait_for(func(): return not keyed_sync.has_authority(), "former writer returns to proxy mode"): return
@@ -472,6 +568,48 @@ func _shared_guest() -> void:
     _step("guest_step", 3)
     await _wait_step("guest_step", 3)
 
+func _invalid_integer(host: bool) -> void:
+    var actor: Node
+    if host:
+        actor = primary.spawn(InvalidInteger)
+    else:
+        if not await wait_for(func(): return _actors.has("invalid_integer"), "valid initial integer baseline"): return
+        actor = _actors.invalid_integer
+    var sync := actor.get_node("Sync") as NetcodeSharedReplicator
+    var game: NetcodeGame
+    for key in actor.get_meta_list():
+        if String(key).begins_with("netcode_binding_"):
+            var hex_id := String(key).trim_prefix("netcode_binding_")
+            var instance_id := (hex_id.left(-8).hex_to_int() << 32) | hex_id.right(8).hex_to_int()
+            game = instance_from_id(instance_id) as NetcodeGame
+    check(game != null, "locate the bound low-level SDK game")
+    if not game: return
+    var id := sync.get_object_id()
+    if host:
+        if not await _wait_step("guest_step", 1): return
+        check(game.submit(id, [12.0, PackedByteArray([1])]), "submit a schema-valid short integer slot")
+        if not await _wait_step("guest_step", 2): return
+        check(game.submit(id, [13.0, PackedByteArray([1])]), "update another slot while the integer is invalid")
+        if not await _wait_step("guest_step", 3): return
+        var valid := PackedByteArray()
+        valid.resize(8)
+        valid.encode_s64(0, 814)
+        check(game.submit(id, [13.0, valid]), "repair only the invalid slot")
+    else:
+        var writes: int = actor.smoothed_writes
+        _step("guest_step", 1)
+        if not await wait_for(func(): return game.read_fields(id, false)[1].size() == 1, "invalid revision delivered"): return
+        for i in 8: await physics_frame
+        print("INVALID prefix_writes=", actor.smoothed_writes - writes)
+        check(actor.smoothed_writes == writes and actor.smoothed == 0.0, "invalid snapshot runs no setters")
+        _step("guest_step", 2)
+        if not await wait_for(func(): return game.read_fields(id, false)[0] == 13.0, "second invalid revision delivered"): return
+        for i in 3: await physics_frame
+        check(actor.smoothed_writes == writes, "a change in another slot waits for the invalid integer")
+        _step("guest_step", 3)
+        if not await wait_for(func(): return actor.value == 814, "corrected integer applied"): return
+        check(actor.smoothed == 13.0 and actor.smoothed_writes == writes + 1, "repair applies the complete valid snapshot once")
+
 func _simulation_host() -> void:
     if not await wait_for(func(): return Netcode.get_room().get_player_count() == 2, "prediction client room seat"): return
     var server := primary.spawn(Server, func(sync: NetcodeServerReplicator, actor: Node):
@@ -482,7 +620,9 @@ func _simulation_host() -> void:
     var plain := primary.spawn(SpatialPosition, func(_sync: NetcodeReplicator, actor: Node):
         actor.set("position_xz", Vector2(2, 2))
         actor.set("value", 804))
-    if not server or not near or not far or not plain:
+    var other := primary.spawn(SpatialPosition, func(_sync: NetcodeReplicator, actor: Node):
+        actor.set("position_xz", Vector2(3000, 3000)))
+    if not server or not near or not far or not plain or not other:
         check(false, "spawn predicted actor and spatial pair")
         return
     var sync: NetcodeServerReplicator = server.get_node("Sync")
@@ -490,11 +630,63 @@ func _simulation_host() -> void:
     sync.authority_changed.connect(func(granted: bool): _server_authority_changes += int(granted))
     check(sync.get_input_authority() == 2, "staged input authority is active after spawn")
     if not await _wait_step("guest_step", 1): return
+    check(sync.is_write_ready(), "server writer has installed its baseline")
+    server.value = -2222
+    var prediction_ready: Array[bool] = []
+    server.value_written = func(_next: int): prediction_ready.append(sync.is_write_ready())
+    if not await wait_for(func(): return not prediction_ready.is_empty(), "ordinary model restores a changed scene field"): return
+    server.value_written = Callable()
+    print("PREDICTION setter_ready=", prediction_ready[0])
+    check(prediction_ready[0], "ordinary model application preserves established write readiness")
     near.value = 803
     await physics_frame
     var reads: int = plain.position_reads
+    var values: int = plain.value_reads
     for i in 4: await physics_frame
     check(plain.position_reads - reads == 4, "AOI and authority sampling share one coordinate read per physics step")
+    check(plain.value_reads - values == 4, "default interval reads a writer field every physics frame")
+    var config: NetcodeReplicationConfig = plain.get_node("Sync").replication_config
+    var plain_sync := plain.get_node("Sync") as NetcodeSharedReplicator
+    plain_sync.update_interval = 8
+    values = plain.value_reads
+    for i in 12: await physics_frame
+    check(plain.value_reads - values == 12, "send interval leaves getter cadence unchanged")
+    config.sample_interval = 4
+    plain_sync.sample_interval = 2
+    values = plain.value_reads
+    var inherited: int = other.value_reads
+    for i in 12: await physics_frame
+    check(plain.value_reads - values == 6 and other.value_reads - inherited == 3, "node interval overrides its shared resource")
+    plain_sync.sample_interval = 0
+    plain_sync.update_interval = 1
+    reads = plain.position_reads
+    values = plain.value_reads
+    var other_values: int = other.value_reads
+    for i in 12:
+        var previous: int = plain.value_reads
+        var other_previous: int = other.value_reads
+        await physics_frame
+        check(plain.value_reads == previous or other.value_reads == other_previous, "consecutive writer IDs sample on different frames")
+    check(plain.value_reads - values == 3, "four-frame interval samples a regular writer three times in twelve steps")
+    check(other.value_reads - other_values == 3, "both writers honor their shared interval")
+    check(plain.position_reads - reads == 12, "AOI still samples each physics frame")
+    config.property_sync_intervals = {^":value": 1, ^".:slow_value": 6}
+    reads = plain.position_reads
+    values = plain.value_reads
+    var slow_reads: int = plain.slow_reads
+    for i in 12: await physics_frame
+    check(plain.value_reads - values == 12 and plain.slow_reads - slow_reads == 2, "one object samples two properties at one and six frames")
+    check(plain.position_reads - reads == 12, "mixed property intervals keep AOI current with one read per frame")
+    config.property_sync_intervals = {^":value": 1, ^":slow_value": 2147483647}
+    plain.slow_value = 806
+    plain.value = 810
+    if not await _wait_step("field_interval", 1): return
+    config.property_sync_intervals = {^":value": 1, ^":slow_value": 2}
+    if not await _wait_step("field_interval", 2): return
+    config.property_sync_intervals = {}
+    config.sync_interval_frames = 0
+    check(config.sync_interval_frames == 1, "interval clamps to one")
+    config.sync_interval_frames = 4
     check(plain.get_node("Sync").want_authority(true, 4), "configure a throttled spatial writer")
     plain.set("position_xz", Vector2(2, 26))
     plain.set("value", 805)
@@ -541,6 +733,11 @@ func _simulation_guest() -> void:
     if not await wait_for(func(): return first_instance.get_ref() == null and is_instance_valid(_actors.spatial) and _actors.spatial.value == 802,
         "cross into far cell and free the near actor"): return
     _step("guest_step", 1)
+    if not await wait_for(func(): return _actors.spatial_position.value == 810, "fast field reaches guest"): return
+    check(_actors.spatial_position.slow_value == 0, "unsampled edit stays local while a sibling field is published")
+    _step("field_interval", 1)
+    if not await wait_for(func(): return _actors.spatial_position.slow_value == 806, "slow field reaches guest on its own schedule"): return
+    _step("field_interval", 2)
     if not await _wait_step("host_step", 1): return
     if not await wait_for(func(): return plain_instance.get_ref() == null, "plain Node moved out of the subscribed XZ cell"): return
     observer_3d.position.z = 26.0

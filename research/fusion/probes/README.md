@@ -135,6 +135,24 @@ Remove-Item Env:FUSION_PROBE_APP_ID
 
 `--browser` 指定浏览器可执行文件，`--addon` 指定已核对构建的插件目录。Shared 检查晚加入、字段值及稳定计数、节点替换、RPC、兴趣键、写权拒绝/转移和销毁。Host 由玩家 A 在同一普通客户端担任主机，核对 60 个独特输入、重复处理和重置计数。Session 测刚体、地图、Master 更替、普通重新加入和直接关闭浏览器。运行输出按观察端记录玩家号和本地物理帧。两端的帧号属于各自的时钟。[完整结果与适用条件](../findings/client-audit.md)
 
+## 原版 Web · 属性采集与发送限频
+
+沿用上一节的环境，从框架仓根目录运行。`--sync-lab-config` 读取同级示例仓中由 Git 忽略的配置文件。若进程已设 `FUSION_PROBE_APP_ID`，优先使用该值。
+
+```powershell
+python -B research/fusion/probes/cloud_web.py --mode sampling --sync-lab-config ../examples/sync-lab/override.cfg --region asia
+```
+
+A 确认拥有对象，B 确认为代理。四轮在同一房间依次设置 `update_interval` 为 `1、4、16、1`。每轮在 60 Hz 物理时钟上写入 180 个不同的浮点整数，最后保留终值。`FUSION_SAMPLING` 行保存 getter 序号、B 的 setter 序号、缺失序号、计数和墙钟耗时。`PASS sampling` 表示每轮 getter 逐个读到全部序号，B 应用了其中一部分并收敛至最后一个值。用两轮间隔 1 作为基准，比较其间各轮在 B 的应用次数。发送侧的分频位置以原版 Core 指令验证。[双端结果](../findings/client-audit.md#不同物理步的采集与发送限频) · [Core 对象分频](../findings/property-binding.md#原版调用与指令证据)
+
+若要直接量对象状态的出站间隔，运行同一个工具的 `outbound` 模式。两端入房后，用 Chrome DevTools 记录 A 发送的 WebSocket 二进制帧。每轮同一对象写入 240 个序号，在同步字符串中附带同帧标记。程序按 Preview 555 字符串堆里的字节位置和值识别状态，只统计每个标记首次出站的时间，计算间隔时排除写入结束后持续保留的终值。B 最后核对终值与标记。输出 `FUSION_OUTBOUND` 及通过标记 `PASS outbound_scheduling`。
+
+```powershell
+python -B research/fusion/probes/cloud_web.py --mode outbound --sync-lab-config ../examples/sync-lab/override.cfg --region asia
+```
+
+离线复查时运行下方「原版 · 已命名函数和原生调用点」的探针，查看 `Property send scheduling` 段。若要亲自核对取余分支，使用同一库和 `llvm-objdump -d --start-address=0x462c10 --stop-address=0x462c80 $elf`。2026-11-29 新增的 6 个发送调用点随原有检查一并复核，41/41 通过。
+
 ## 2026-11-22 三维刚体联机对照
 
 Fusion 用上一节的 `cloud_web.py --mode session --region asia`，两个独立浏览器客户端连接 Photon Cloud。自研用 Godot 4.7.1 两个 Windows 进程、回环直连和实际 NetcodeReplicator。两边均使用半径 0.25 m 的球、中心位于 x=3 m 且厚 0.25 m 的静态墙、零重力、零线性阻尼。持权端以 3 m/s 发球，然后传送至 x=25 m，以 0.5 m/s 唤醒并最终休眠。传送阈值设为 10 m、90°。自研分别保留默认速度校正和显式改用 Blend。

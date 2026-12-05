@@ -24,6 +24,16 @@
 - 出现矛盾时，先记录最早的分歧阶段。修正研究记录，再沿引用检查规格、设计决定、代码和回归断言；记录哪些环节受影响、哪些已有观测仍有效。SDK 更新时保留旧结论的版本范围。
 - 交接时在路线图留下证据进度、实现进度、对照进度、未决项、已有复现命令和下一步实验。联网实验受阻时记录实际错误与环境，并完成可独立执行的离线检查。
 
+### 验证原版 Fusion Godot
+
+1. 在框架仓根目录运行 `python -B research/fusion/probes/cloud_web.py --mode sampling --sync-lab-config ../examples/sync-lab/override.cfg --region asia`。需要 Python Playwright、Chromium 和 Racing 3.0.0 随附的 Preview 555 Web 模板及插件。运行器校验原版文件指纹，用两个独立浏览器上下文加入新建的 Photon Cloud Shared 房。可用 `FUSION_PROBE_APP_ID` 覆盖本地配置。App ID 留在本机配置或进程环境中，文档和日志只记录配置来源。[探针复现](research/fusion/probes/README.md#原版-web--属性采集与发送限频)
+2. 固定进程模式、物理频率、对象权威和字段绑定。用连续序号标记输入，分别记录权威端 getter 实际读取的值、发送阶段观测和代理端 setter 实际应用的值。每轮先等基准状态到达，结束后等最终值收敛。对照 `update_interval` 的 `1 → 4 → 16 → 1` 四轮，检查每轮所有源序号都被采集、客机应用序号属于该轮采样且最终值一致。字段应用次数只代表接收端的可见结果。
+3. 判断限频在哪一侧时，沿原版属性 setter 追到 Core 的分频条件和状态差量写入点。发送字段数、包数和 Cloud 转发策略需要相应阶段的独立证据。记录版本、区域、双端角色、每轮计数、退出码及失败阶段。换版本时重验指纹、绑定和运行结果。[Preview 555 实测](research/fusion/findings/client-audit.md#不同物理步的采集与发送限频) · [分频分支](research/fusion/findings/property-binding.md#原版调用与指令证据)
+
+需要直接核对对象发送间隔时，将上述命令的模式改为 `--mode outbound`。探针在权威端匹配 WebSocket 帧里的对象状态标记，并用首次出站时间计算间隔。[出站测量方式](research/fusion/probes/README.md#原版-web--属性采集与发送限频)
+
+验证 sync-lab 本体的 Windows 双端同步时，从同级 `examples` 仓根目录运行 `python -B tools/verify_sync_lab.py 128 --sdk sync-lab/addons/netcode --backend Fusion --cloud --seconds 65`。留足两端连接重试时间，并检查双端的字段覆盖与 AOI 切换。该场景用于验收房间和字段流程，逐属性采集次数用上述 Web 探针核对。[Windows 与 Web 结果](research/fusion/findings/client-audit.md#不同物理步的采集与发送限频)
+
 ## SDK 与示例工作区
 
 框架由 Core 和三个独立平台 SDK 组成。游戏维护在同级 examples 仓库。平台编译消费 Core 的安装前缀。Windows 本地 SDK 构建树位于 out/build/win-x64/sdk/<产品>/<配置>/，对应头文件和库安装至 out/install/win-x64-msvc-mt/<配置>/<产品>/。SDK 归档写入 out/packages/<产品>-win-x64[-debug]/{current,previous}/。沿用下列容量、标记和轮换约定。游戏产物在示例仓库的 out/ 管理。原有车场与 Godot 游戏包槽位随游戏迁出。

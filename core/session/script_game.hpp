@@ -49,6 +49,22 @@ class ScriptGame {
     bool model(SchemaId schema, std::vector<FieldId> writable, ClaimMode policy, Tick cooldown);
     // One mounted publisher per local object. 2 = install baseline, 1 = apply update, 0 = no application.
     int sync_replica(ObjectId id,const Values& sample,Values& applied,bool forecast=false);
+    struct ReplicaIdentity {
+        RoundId round = 0;
+        PlayerId writer = 0;
+        Tick epoch = 0;
+        std::uint32_t term = 0;
+        bool operator==(const ReplicaIdentity& other) const {
+            return round == other.round && writer == other.writer && epoch == other.epoch && term == other.term;
+        }
+    };
+    ReplicaIdentity replica_identity(ObjectId id, bool local_writer_only = false);
+    // Returns the correction mask. With recheck, also include later read-only fields that a
+    // correction setter could change. Output values follow the union of both masks in schema order.
+    std::uint64_t sync_sampled_fields(ObjectId id, const ReplicaIdentity& expected, std::uint64_t mask,
+                                      const Values& sampled, Values& corrections, std::uint64_t* recheck = nullptr);
+    // Last accepted sample for the local writer's current grant, in schema order.
+    const Values* writer_replica_sample(ObjectId id);
     // Returns changed observer values in mask order, or a full baseline on rebind.
     int receive_replica(ObjectId id, Values& applied, std::uint64_t& mask);
     enum class ReplicaRole { Observer, Writer, PendingCreator };

@@ -1,6 +1,8 @@
 #include "native_nodes.hpp"
 #include "native_session.hpp"
 #include "scene_binding.hpp"
+#include <algorithm>
+#include <cmath>
 
 #include <godot_cpp/classes/character_body2d.hpp>
 #include <godot_cpp/classes/character_body3d.hpp>
@@ -27,6 +29,42 @@ void NetcodeReplicationConfig::_bind_methods()
     NETCODE_PROPERTY(NetcodeReplicationConfig, angle_properties, Variant::ARRAY, "angle_properties",
                      PROPERTY_HINT_ARRAY_TYPE, "NodePath");
     NETCODE_PROPERTY(NetcodeReplicationConfig, apply_proxy_changes_only, Variant::BOOL, "apply_proxy_changes_only");
+    ClassDB::bind_method(D_METHOD("get_sync_interval_frames"), &NetcodeReplicationConfig::get_sync_interval_frames);
+    ClassDB::bind_method(D_METHOD("set_sync_interval_frames", "frames"), &NetcodeReplicationConfig::set_sync_interval_frames);
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "sample_interval", PROPERTY_HINT_RANGE, "1,2147483647,1"),
+                 "set_sync_interval_frames", "get_sync_interval_frames");
+    ADD_PROPERTY(PropertyInfo(Variant::INT, "sync_interval_frames", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NONE),
+                 "set_sync_interval_frames", "get_sync_interval_frames");
+    NETCODE_PROPERTY(NetcodeReplicationConfig, property_sync_intervals, Variant::DICTIONARY, "property_sync_intervals");
+}
+
+void NetcodeReplicationConfig::set_sync_interval_frames(int frames)
+{
+    if (frames < 1) frames = 1;
+    if (frames == sync_interval_frames_) return;
+    sync_interval_frames_ = frames;
+    ++interval_revision_;
+    emit_changed();
+}
+
+void NetcodeReplicationConfig::set_property_sync_intervals(const Dictionary& intervals)
+{
+    Dictionary next;
+    const auto keys = intervals.keys();
+    for (int64_t i = 0; i < keys.size(); ++i) {
+        const Variant key = keys[i];
+        const Variant frames = intervals[key];
+        if ((key.get_type() != Variant::NODE_PATH && key.get_type() != Variant::STRING) ||
+            frames.get_type() != Variant::INT || int64_t(frames) < 1) continue;
+        NodePath path = key;
+        if (path.is_absolute() || !path.get_subname_count()) continue;
+        if (!path.get_name_count()) path = NodePath(String(".") + String(path));
+        next[path] = std::min<int64_t>(int64_t(frames), INT32_MAX);
+    }
+    if (next == property_intervals_) return;
+    property_intervals_ = next;
+    ++interval_revision_;
+    emit_changed();
 }
 
 void NetcodeReplicationConfig::set_properties(const TypedArray<NodePath>& paths)
@@ -63,15 +101,31 @@ void NetcodeReplicationConfig::set_apply_proxy_changes_only(bool enabled)
 void NetcodeReplicator::_bind_methods()
 {
     NETCODE_PROPERTY(NetcodeReplicator, root_path, Variant::NODE_PATH, "root_path");
-    NETCODE_PROPERTY(NetcodeReplicator, root_replication_mode, Variant::INT, "root_replication_mode",
-                     PROPERTY_HINT_ENUM, "None,Auto");
     NETCODE_PROPERTY(NetcodeReplicator, replication_config, Variant::OBJECT, "replication_config",
                      PROPERTY_HINT_RESOURCE_TYPE, "NetcodeReplicationConfig");
-    NETCODE_PROPERTY(NetcodeReplicator, interest_destroy_on_exit, Variant::BOOL, "interest_destroy_on_exit");
-    NETCODE_PROPERTY(NetcodeReplicator, spatial_interest, Variant::BOOL, "spatial_interest");
+    NETCODE_PROPERTY(NetcodeReplicator, sample_interval, Variant::INT, "sample_interval",
+                     PROPERTY_HINT_RANGE, "0,2147483647,1,suffix:frames");
+    NETCODE_PROPERTY(NetcodeReplicator, update_interval, Variant::INT, "update_interval",
+                     PROPERTY_HINT_RANGE, "1,65535,1,suffix:steps");
+    NETCODE_PROPERTY(NetcodeReplicator, object_interpolation_time, Variant::FLOAT, "object_interpolation_time",
+                     PROPERTY_HINT_RANGE, "0.01,1.0,0.005,suffix:s");
+    ADD_GROUP("Interest", "");
+    NETCODE_PROPERTY(NetcodeReplicator, interest_mode, Variant::INT, "interest_mode",
+                     PROPERTY_HINT_ENUM, "Global,Area,User");
+    NETCODE_PROPERTY(NetcodeReplicator, spatial_interest, Variant::BOOL, "spatial_interest",
+                     PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NONE);
     NETCODE_PROPERTY(NetcodeReplicator, spatial_position_property, Variant::STRING_NAME, "spatial_position_property");
     NETCODE_PROPERTY(NetcodeReplicator, user_keys, Variant::PACKED_INT64_ARRAY, "user_keys");
+    NETCODE_PROPERTY(NetcodeReplicator, interest_destroy_on_exit, Variant::BOOL, "interest_destroy_on_exit");
+    ADD_GROUP("Root Replication", "root_");
+    NETCODE_PROPERTY(NetcodeReplicator, root_replication_mode, Variant::INT, "root_replication_mode",
+                     PROPERTY_HINT_ENUM, "None,Auto");
+    NETCODE_PROPERTY(NetcodeReplicator, root_global_coordinates, Variant::BOOL, "root_global_coordinates");
+    ADD_GROUP("Advanced RPC", "");
     NETCODE_PROPERTY(NetcodeReplicator, rpc_methods, Variant::PACKED_STRING_ARRAY, "rpc_methods");
+    BIND_ENUM_CONSTANT(INTEREST_GLOBAL);
+    BIND_ENUM_CONSTANT(INTEREST_AREA);
+    BIND_ENUM_CONSTANT(INTEREST_USER);
     BIND_ENUM_CONSTANT(NONE);
     BIND_ENUM_CONSTANT(AUTO);
     ClassDB::bind_method(D_METHOD("replication_root"), &NetcodeReplicator::replication_root);
@@ -88,10 +142,74 @@ void NetcodeReplicator::_bind_methods()
     ADD_SIGNAL(MethodInfo("authority_changed", PropertyInfo(Variant::BOOL, "has_authority")));
 }
 
+int NetcodeReplicator::effective_sample_interval() const
+{
+    return sample_interval_ ? sample_interval_ : (config_.is_valid() ? config_->get_sync_interval_frames() : 1);
+}
+
+void NetcodeReplicator::set_sample_interval(int frames)
+{
+    sample_interval_ = std::max(0, frames);
+}
+
+void NetcodeReplicator::set_update_interval(int steps)
+{
+    update_interval_ = std::clamp(steps, 1, int(UINT16_MAX));
+    if (game_.is_valid() && object_id_) game_->set_object_update_interval(object_id_, update_interval_);
+}
+
+void NetcodeReplicator::set_object_interpolation_time(double seconds)
+{
+    if (std::isfinite(seconds)) interpolation_time_ = std::clamp(seconds, 0.01, 1.0);
+}
+
+int NetcodeReplicator::get_interest_mode() const
+{
+    if (interest_mode_ >= 0) return interest_mode_;
+    if (spatial_interest_) return INTEREST_AREA;
+    return user_keys_.is_empty() ? INTEREST_GLOBAL : INTEREST_USER;
+}
+
+void NetcodeReplicator::set_interest_mode(int mode)
+{
+    if (mode < INTEREST_GLOBAL || mode > INTEREST_USER) return;
+    interest_mode_ = mode;
+    notify_property_list_changed();
+}
+
+void NetcodeReplicator::set_spatial_interest(bool enabled)
+{
+    interest_mode_ = -1;
+    spatial_interest_ = enabled;
+    notify_property_list_changed();
+}
+
+PackedInt64Array NetcodeReplicator::active_user_keys() const
+{
+    return interest_mode_ < 0 || interest_mode_ == INTEREST_USER ? user_keys_ : PackedInt64Array();
+}
+
+void NetcodeReplicator::_validate_property(PropertyInfo& property) const
+{
+    const auto mode = get_interest_mode();
+    if (property.name == StringName("user_keys") && mode != INTEREST_USER) {
+        property.usage &= ~(PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE);
+    } else if ((property.name == StringName("spatial_position_property") && mode != INTEREST_AREA) ||
+               (property.name == StringName("interest_destroy_on_exit") && mode == INTEREST_GLOBAL)) {
+        property.usage &= ~PROPERTY_USAGE_EDITOR;
+    } else if (property.name == StringName("root_global_coordinates")) {
+        auto* root = replication_root();
+        if (root_mode_ != AUTO || (!Object::cast_to<Node2D>(root) && !Object::cast_to<Node3D>(root)) ||
+            Object::cast_to<RigidBody2D>(root) || Object::cast_to<RigidBody3D>(root))
+            property.usage &= ~PROPERTY_USAGE_EDITOR;
+    }
+}
+
 void NetcodeReplicator::set_root_path(const NodePath& path)
 {
     root_path_ = path;
     root_is_parent_ = path == NodePath("..");
+    notify_property_list_changed();
 }
 
 Node* NetcodeReplicator::replication_root() const
@@ -132,11 +250,11 @@ TypedArray<NodePath> NetcodeReplicator::auto_paths() const
         return paths;
     }
     if (Object::cast_to<Node3D>(root)) {
-        paths.push_back(NodePath(".:position"));
-        paths.push_back(NodePath(".:quaternion"));
+        paths.push_back(NodePath(global_coordinates_ ? ".:global_position" : ".:position"));
+        paths.push_back(NodePath(global_coordinates_ ? ".:global_rotation" : ".:quaternion"));
     } else if (Object::cast_to<Node2D>(root)) {
-        paths.push_back(NodePath(".:position"));
-        paths.push_back(NodePath(".:rotation"));
+        paths.push_back(NodePath(global_coordinates_ ? ".:global_position" : ".:position"));
+        paths.push_back(NodePath(global_coordinates_ ? ".:global_rotation" : ".:rotation"));
     }
     if (Object::cast_to<CharacterBody2D>(root) || Object::cast_to<CharacterBody3D>(root)) {
         paths.push_back(NodePath(".:velocity"));
@@ -146,13 +264,14 @@ TypedArray<NodePath> NetcodeReplicator::auto_paths() const
 
 void NetcodeSharedReplicator::_bind_methods()
 {
+    ADD_GROUP("Authority", "");
     NETCODE_PROPERTY(NetcodeSharedReplicator, owner_mode, Variant::INT, "owner_mode",
                      PROPERTY_HINT_ENUM, "Transaction,Player Attached,Dynamic,Master Client");
     BIND_ENUM_CONSTANT(TRANSACTION);
     BIND_ENUM_CONSTANT(PLAYER_ATTACHED);
     BIND_ENUM_CONSTANT(DYNAMIC);
     BIND_ENUM_CONSTANT(MASTER_CLIENT);
-    ClassDB::bind_method(D_METHOD("want_authority", "want", "send_interval"), &NetcodeSharedReplicator::want_authority, DEFVAL(0));
+    ClassDB::bind_method(D_METHOD("want_authority", "want", "sample_interval_ticks"), &NetcodeSharedReplicator::want_authority, DEFVAL(0));
     ClassDB::bind_method(D_METHOD("is_proxy_changes_only_enabled"), &NetcodeSharedReplicator::is_proxy_changes_only_enabled);
     ClassDB::bind_method(D_METHOD("answer_authority", "requester", "approved"), &NetcodeSharedReplicator::answer_authority);
     ClassDB::bind_method(D_METHOD("reclaim_authority"), &NetcodeSharedReplicator::reclaim_authority);
@@ -164,7 +283,7 @@ bool NetcodeSharedReplicator::want_authority(bool want, int send_interval)
 {
     auto* session = NetcodeSession::instance();
     if (send_interval < 0 || !session || !session->want_authority(get_object_id(), want)) return false;
-    write_interval_ = uint32_t(send_interval);
+    sampling_schedule_.set_tick_interval(uint32_t(send_interval));
     return true;
 }
 
@@ -298,6 +417,7 @@ bool NetcodeReplicator::bind_adapter(const Ref<NetcodeGame>& game, int64_t id)
     proxy_changes_only_ = requested && scene_binding_->can_apply_changes();
     game_ = game;
     object_id_ = id;
+    game->set_object_update_interval(id, update_interval_);
     return true;
 }
 
@@ -306,12 +426,12 @@ bool NetcodeReplicator::adapter_uses_body() const
     return !scene_binding_ || scene_binding_->uses_body();
 }
 
-Array NetcodeReplicator::sample_adapter(const Ref<NetcodeGame>& game)
+Array NetcodeReplicator::sample_adapter(const Ref<NetcodeGame>& game, Node* spawn_parent)
 {
     const auto binding = scene_binding_;
     if (!binding) return {};
     if (game.is_valid()) binding->set_game(game);
-    return binding->sample();
+    return binding->sample(UINT64_MAX, spawn_parent);
 }
 
 bool NetcodeReplicator::prime_adapter()
@@ -359,7 +479,6 @@ void NetcodeReplicator::unbind()
     last_authority_ = false;
     proxy_changes_only_ = false;
     spatial_key_ = 0;
-    last_write_tick_ = 0;
 }
 
 void NetcodeReplicator::set_spatial_position_property(const StringName& property)
@@ -380,9 +499,9 @@ void NetcodeReplicator::_notification(int what)
             return UtilityFunctions::is_instance_id_valid(self) && game_ == game && object_id_ == object &&
                    !is_queued_for_deletion();
         };
-        const bool spatial_property = spatial_interest_ && !spatial_position_property_.is_empty();
+        const bool spatial_property = get_spatial_interest() && !spatial_position_property_.is_empty();
         const auto* session = spatial_property ? NetcodeSession::instance() : nullptr;
-        const bool reuse_position = session && session->is_host() && !provisional_ && write_interval_ <= 1 &&
+        const bool reuse_position = session && session->is_host() && !provisional_ && !sampling_schedule_.has_tick_interval() &&
             proxy_changes_only_ && scene_binding_ && scene_binding_->can_sample_spatial_position() &&
             game->native_authority(object);
         if (!reuse_position) {
@@ -395,34 +514,26 @@ void NetcodeReplicator::_notification(int what)
         if (!applied_model) {
             using Result = NetcodeSceneBinding::ReceiveResult;
             auto direct_step = Result::Unavailable;
-            if (proxy_changes_only_ && !provisional_ && !reuse_position && write_interval_ <= 1 && scene_binding_) {
+            if (proxy_changes_only_ && !provisional_ && !reuse_position && !sampling_schedule_.has_tick_interval() && scene_binding_) {
                 const auto binding = scene_binding_;
-                last_write_tick_ = 0;
                 direct_step = binding->receive(true);
                 if (direct_step == Result::PendingCreator) return;
-                if (direct_step == Result::Writer) binding->step(0.0);
+                if (direct_step == Result::Writer) binding->step(0.0, nullptr, config_.ptr(), &sampling_schedule_, effective_sample_interval(), interpolation_time_);
                 unchanged_proxy = direct_step == Result::Unchanged;
             }
             if (direct_step == Result::Unavailable) {
                 if ((!reuse_position && game->pending_creator(object)) || (provisional_ && !game->native_authority(object))) return;
                 if (provisional_) prime_adapter();
                 provisional_ = false;
-                if (write_interval_ > 1 && is_write_ready()) {
-                    const auto tick = game->simulation_tick();
-                    if (last_write_tick_ && tick - last_write_tick_ < write_interval_) return;
-                    last_write_tick_ = tick;
-                } else {
-                    last_write_tick_ = 0;
-                }
                 const bool receive_only = proxy_changes_only_ && !reuse_position && !game->native_authority(object);
                 if (const auto binding = scene_binding_) {
                     if (receive_only) unchanged_proxy = binding->receive(false) != Result::Applied;
                     else if (reuse_position) {
                         Variant position;
-                        binding->step(0.0, &position);
+                        binding->step(0.0, &position, config_.ptr(), &sampling_schedule_, effective_sample_interval(), interpolation_time_);
                         if (!bound()) return;
                         update_spatial_distribution(position.get_type() != Variant::NIL ? &position : nullptr);
-                    } else binding->step(binding->can_apply_changes() ? 0.0 : get_physics_process_delta_time());
+                    } else binding->step(binding->can_apply_changes() ? 0.0 : get_physics_process_delta_time(), nullptr, config_.ptr(), &sampling_schedule_, effective_sample_interval(), interpolation_time_);
                 }
             }
             if (!unchanged_proxy && !bound()) return;
@@ -442,7 +553,7 @@ uint64_t NetcodeReplicator::spatial_cell() const
 
 void NetcodeReplicator::update_spatial_distribution(const Variant* sampled_position)
 {
-    if (!spatial_interest_ || !object_id_) return;
+    if (!get_spatial_interest() || !object_id_) return;
     auto* session = NetcodeSession::instance();
     if (!session || !session->is_host()) return;
     const auto object = object_id_;
@@ -453,7 +564,7 @@ void NetcodeReplicator::update_spatial_distribution(const Variant* sampled_posit
     if (uses_property && (!UtilityFunctions::is_instance_id_valid(self) || game_ != game || object_id_ != object ||
                           is_queued_for_deletion())) return;
     if (cell == spatial_key_) return;
-    if (game_->distribute_native_cell(object, cell)) spatial_key_ = cell;
+    if (game_->distribute_native_cell(object, cell, update_interval_)) spatial_key_ = cell;
 }
 
 #undef NETCODE_PROPERTY

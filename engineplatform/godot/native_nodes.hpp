@@ -43,6 +43,12 @@ public:
     void set_angle_properties(const godot::TypedArray<godot::NodePath>& paths);
     bool get_apply_proxy_changes_only() const { return proxy_changes_only_; }
     void set_apply_proxy_changes_only(bool enabled);
+    int get_sync_interval_frames() const { return sync_interval_frames_; }
+    void set_sync_interval_frames(int frames);
+    godot::Dictionary get_property_sync_intervals() const { return property_intervals_.duplicate(); }
+    void set_property_sync_intervals(const godot::Dictionary& intervals);
+    bool has_property_intervals() const { return !property_intervals_.is_empty(); }
+    uint64_t interval_revision() const { return interval_revision_; }
 
 protected:
     static void _bind_methods();
@@ -52,6 +58,9 @@ private:
     godot::Dictionary limits_;
     godot::TypedArray<godot::NodePath> smooth_, angles_;
     bool proxy_changes_only_ = false;
+    int sync_interval_frames_ = netcode::FieldSamplingSchedule::default_interval_frames;
+    godot::Dictionary property_intervals_;
+    uint64_t interval_revision_ = 0;
 };
 
 class NetcodeReplicator : public godot::Node {
@@ -59,21 +68,34 @@ class NetcodeReplicator : public godot::Node {
 
 public:
     enum RootMode { NONE, AUTO };
+    enum InterestMode { INTEREST_GLOBAL, INTEREST_AREA, INTEREST_USER };
+    int get_sample_interval() const { return sample_interval_; }
+    void set_sample_interval(int frames);
+    int get_update_interval() const { return update_interval_; }
+    void set_update_interval(int steps);
+    double get_object_interpolation_time() const { return interpolation_time_; }
+    void set_object_interpolation_time(double seconds);
+    bool get_root_global_coordinates() const { return global_coordinates_; }
+    void set_root_global_coordinates(bool enabled) { global_coordinates_ = enabled; }
+    int get_interest_mode() const;
+    void set_interest_mode(int mode);
+    godot::PackedInt64Array active_user_keys() const;
+    int effective_sample_interval() const;
     ~NetcodeReplicator() override;
     godot::NodePath get_root_path() const { return root_path_; }
     void set_root_path(const godot::NodePath& path);
     int get_root_replication_mode() const { return root_mode_; }
-    void set_root_replication_mode(int mode) { root_mode_ = mode; }
+    void set_root_replication_mode(int mode) { root_mode_ = mode; notify_property_list_changed(); }
     godot::Ref<NetcodeReplicationConfig> get_replication_config() const { return config_; }
     void set_replication_config(const godot::Ref<NetcodeReplicationConfig>& config) { config_ = config; }
     bool get_interest_destroy_on_exit() const { return destroy_on_exit_; }
     void set_interest_destroy_on_exit(bool enabled) { destroy_on_exit_ = enabled; }
-    bool get_spatial_interest() const { return spatial_interest_; }
-    void set_spatial_interest(bool enabled) { spatial_interest_ = enabled; }
+    bool get_spatial_interest() const { return get_interest_mode() == INTEREST_AREA; }
+    void set_spatial_interest(bool enabled);
     godot::StringName get_spatial_position_property() const { return spatial_position_property_; }
     void set_spatial_position_property(const godot::StringName& property);
     godot::PackedInt64Array get_user_keys() const { return user_keys_; }
-    void set_user_keys(const godot::PackedInt64Array& keys) { user_keys_ = keys; }
+    void set_user_keys(const godot::PackedInt64Array& keys) { user_keys_ = keys; notify_property_list_changed(); }
     godot::Node* replication_root() const;
     godot::Node* target(const godot::NodePath& path) const;
     godot::NodePath canonical(const godot::NodePath& path) const;
@@ -87,6 +109,7 @@ public:
 protected:
     static void _bind_methods();
     void _notification(int what);
+    void _validate_property(godot::PropertyInfo& property) const;
 
 private:
     friend class NetcodeSession;
@@ -96,7 +119,7 @@ private:
     godot::Dictionary prepare_adapter();
     bool bind_adapter(const godot::Ref<NetcodeGame>& game, int64_t id);
     bool adapter_uses_body() const;
-    godot::Array sample_adapter(const godot::Ref<NetcodeGame>& game = {});
+    godot::Array sample_adapter(const godot::Ref<NetcodeGame>& game = {}, godot::Node* spawn_parent = nullptr);
     bool prime_adapter();
     bool apply_adapter_model(const godot::Array& fields);
     bool apply_baseline();
@@ -108,6 +131,11 @@ private:
     godot::NodePath root_path_{".."};
     bool root_is_parent_ = true;
     int root_mode_ = NONE;
+    int sample_interval_ = 0; // Inherit the resource default.
+    uint16_t update_interval_ = 1;
+    double interpolation_time_ = 0.15;
+    bool global_coordinates_ = false;
+    int interest_mode_ = -1; // Older scenes encode the mode with spatial_interest and user_keys.
     godot::Ref<NetcodeReplicationConfig> config_;
     bool destroy_on_exit_ = false;
     bool spatial_interest_ = false;
@@ -121,11 +149,11 @@ private:
     bool provisional_ = false;
     bool last_authority_ = false;
     bool proxy_changes_only_ = false;
-    uint32_t write_interval_ = 0;
-    uint32_t last_write_tick_ = 0;
+    netcode::FieldSamplingSchedule sampling_schedule_;
 };
 
 VARIANT_ENUM_CAST(NetcodeReplicator::RootMode);
+VARIANT_ENUM_CAST(NetcodeReplicator::InterestMode);
 
 class NetcodeSharedReplicator : public NetcodeReplicator {
     GDCLASS(NetcodeSharedReplicator, NetcodeReplicator)

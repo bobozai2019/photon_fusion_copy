@@ -140,6 +140,12 @@ func _process(_delta: float) -> void:
             record("members", names)
         "measure":
             measure(int(cmd.ticks), int(cmd.hz))
+        "sample_interval":
+            var sync = actor.get_node("Sync")
+            sync.set_update_interval(int(cmd.ticks))
+            record("sample_interval", sync.get_update_interval())
+        "sample_changes":
+            sample_changes(actor, int(cmd.base), int(cmd.ticks), int(cmd.get("wire_trial", 0)))
         "rpc":
             if actor != null:
                 for sequence in range(4):
@@ -222,4 +228,29 @@ func measure(ticks: int, hz: int) -> void:
     for i in range(ticks): await get_tree().physics_frame
     record("sample", [hz, Engine.get_physics_frames()-start[0], Engine.get_process_frames()-start[1],
         tracked.reads-start[2], control.reads-start[3], tracked.sets-start[4], Time.get_ticks_msec()-start[5]])
+
+func sample_changes(actor: Node, base: int, ticks: int, wire_trial: int) -> void:
+    Engine.physics_ticks_per_second = 60
+    actor.captured_scores.clear()
+    var start := Engine.get_physics_frames()
+    var start_us := Time.get_ticks_usec()
+    actor.capture_score_reads = true
+    for sequence in range(1, ticks + 1):
+        await get_tree().physics_frame
+        actor.score = float(base + sequence)
+        if wire_trial > 0:
+            actor.label = wire_tag(wire_trial, sequence)
+    await get_tree().physics_frame
+    actor.capture_score_reads = false
+    record("source_trace", [Engine.get_physics_frames() - start,
+        Time.get_ticks_usec() - start_us, actor.captured_scores.duplicate()])
+
+func wire_tag(trial: int, sequence: int) -> String:
+    const letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~!"
+    var text := ""
+    for index in range(36):
+        @warning_ignore("integer_division")
+        var letter := (sequence * (1 + index % 11) + (sequence / letters.length()) * (index + 2) + index * 3 + trial * 7) % letters.length()
+        text += letters[letter]
+    return text
 

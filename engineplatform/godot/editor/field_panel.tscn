@@ -6,15 +6,29 @@
 size_flags_horizontal = 0
 text = "添加同步属性…"
 
+[node name="Interval" type="HBoxContainer" parent="."]
+
+[node name="Label" type="Label" parent="Interval"]
+text = "资源默认采集间隔（物理帧）"
+
+[node name="Frames" type="SpinBox" parent="Interval"]
+min_value = 1.0
+max_value = 2147483647.0
+value = 1.0
+tooltip_text = "节点 Sample Interval 为 0 时继承资源默认值。字段可单独覆盖。"
+
 [node name="Scroll" type="ScrollContainer" parent="."]
 size_flags_vertical = 3
 
 [node name="Rows" type="GridContainer" parent="Scroll"]
 size_flags_horizontal = 3
-columns = 5
+columns = 6
 
 [node name="PropertyHeader" type="Label" parent="Scroll/Rows"]
 text = "同步属性"
+
+[node name="IntervalHeader" type="Label" parent="Scroll/Rows"]
+text = "采集间隔（帧，0 继承）"
 
 [node name="CapacityHeader" type="Label" parent="Scroll/Rows"]
 text = "容量"
@@ -28,3 +42,4 @@ text = "客户端可写"
 [node name="ActionsHeader" type="Label" parent="Scroll/Rows"]
 
 [connection signal="pressed" from="Choose" to="." method="_open_picker"]
+[connection signal="value_changed" from="Interval/Frames" to="." method="_interval_changed"]

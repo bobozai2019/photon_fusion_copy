@@ -1,5 +1,6 @@
 #include "session/direct_game.hpp"
 #include "game.hpp"
+#include <bitset>
 #include "build_info.hpp"
 #include <string>
 #include "field_value.hpp"
@@ -257,6 +258,9 @@ void NetcodeGame::_bind_methods() {
     ClassDB::bind_method(D_METHOD("_has_replica_layout", "object", "schema"), &NetcodeGame::has_replica_layout);
     ClassDB::bind_method(D_METHOD("submit_fields","object","values"),&NetcodeGame::submit_fields);
     ClassDB::bind_method(D_METHOD("sync_replica","object","sample","forecast"),&NetcodeGame::sync_replica,DEFVAL(false));
+    ClassDB::bind_method(D_METHOD("_replica_identity", "object", "local_only"), &NetcodeGame::script_replica_identity);
+    ClassDB::bind_method(D_METHOD("_sync_sampled_fields", "object", "sample", "mask", "writer"), &NetcodeGame::sync_script_fields);
+    ClassDB::bind_method(D_METHOD("_read_writer_sample", "object"), &NetcodeGame::read_writer_sample);
     ClassDB::bind_method(D_METHOD("unbind_replica","object"),&NetcodeGame::unbind_replica);
     ClassDB::bind_static_method("NetcodeGame", D_METHOD("validate_layout", "config"),
                                 &NetcodeGame::validate_layout);
@@ -615,10 +619,18 @@ bool NetcodeGame::distribute(int64_t object, int kind, const PackedInt64Array& k
     return game_->distribute(object, netcode::InterestKind(kind), ids, divisor);
 }
 
-bool NetcodeGame::distribute_native_cell(int64_t object, uint64_t cell)
+void NetcodeGame::set_object_update_interval(int64_t object, uint16_t divisor)
+{
+    if (!available() || object <= 0 || object > UINT32_MAX) return;
+    auto& session = game_->session();
+    if (session.host()) session.authority().set_send_divisor(object, divisor);
+    else session.writers().set_local_send_divisor(object, divisor);
+}
+
+bool NetcodeGame::distribute_native_cell(int64_t object, uint64_t cell, uint16_t divisor)
 {
     return available() && !stepping_ && object > 0 && object <= UINT32_MAX && game_->session().host() &&
-           game_->session().authority().set_distribution(object, {netcode::InterestKind::Area, cell});
+           game_->session().authority().set_distribution(object, {netcode::InterestKind::Area, cell, divisor});
 }
 bool NetcodeGame::subscribe(int64_t player, int kind, const PackedInt64Array& keys,
                             const PackedInt32Array& rates) {
@@ -808,10 +820,11 @@ bool NetcodeGame::has_replica_layout(int64_t id, int64_t schema) {
     return g.round() && object && object->schema == schema;
 }
 bool NetcodeGame::register_spawn_template(uint32_t template_id, int schema, netcode::ClaimMode mode,
-                                          const PackedInt64Array& keys, bool spatial)
+                                          const PackedInt64Array& keys, bool spatial, uint16_t divisor)
 {
     if (!available() || keys.size() > 64) return false;
     netcode::Distribution distribution;
+    distribution.send_divisor = divisor;
     if (spatial) {
         distribution.kind = netcode::InterestKind::Area;
     } else if (!keys.is_empty()) {
@@ -843,10 +856,7 @@ int64_t NetcodeGame::spawn_template(uint32_t template_id, const netcode::Values&
 }
 bool NetcodeGame::native_authority(int64_t id) const
 {
-    auto* game = game_ ? game_->active() : nullptr;
-    if (!game || !game->object(id) || game->local() != game->writers().writer(id)) return false;
-    const auto* identity = game->host() ? game->world().identity(id) : nullptr;
-    return !identity || !identity->grant_creator;
+    return replica_identity(id, true).round != 0;
 }
 
 bool NetcodeGame::pending_creator(int64_t id) const
@@ -921,8 +931,19 @@ Dictionary NetcodeGame::sync_replica(int64_t id,const Array& sample,bool forecas
     return result;
 }
 
-std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_scene_replica(int64_t id, const Array& sample, bool forecast) {
-    return sync_scene_sample(id, sample, forecast, 0);
+Array NetcodeGame::read_writer_sample(int64_t id) {
+    Array sample;
+    if (available() && id > 0 && id <= UINT32_MAX) {
+        if (const auto* fields = game_->writer_replica_sample(id))
+            for (const auto& field : *fields) sample.push_back(netcode_godot::field_value(field));
+    }
+    return sample;
+}
+
+std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_scene_replica(int64_t id, const Array& sample, bool forecast,
+                                                                         uint64_t sampled_mask,
+                                                                         const netcode::ScriptGame::ReplicaIdentity* writer) {
+    return sync_scene_sample(id, sample, forecast, 0, sampled_mask, writer);
 }
 
 std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_root_replica(int64_t id, const std::pmr::vector<Variant>& sample,
@@ -932,7 +953,8 @@ std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_root_replica(int64_t
 
 template<class Sample>
 std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_scene_sample(int64_t id, const Sample& sample, bool forecast,
-                                                                        uint64_t integer_fields) {
+                                                                        uint64_t integer_fields, uint64_t sampled_mask,
+                                                                        const netcode::ScriptGame::ReplicaIdentity* writer) {
     if (!available() || stepping_ || id<=0 || id>UINT32_MAX) return {};
     auto& g=game_->session(); auto* obj=g.object(id);
     if (!obj) {game_->unbind_replica(id); return {};}
@@ -940,10 +962,13 @@ std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_scene_sample(int64_t
     if (sample.size() != fields.size()) return {};
     // Scene getters run before this call. Converting and committing a sample
     // here is synchronous and does not run any Godot property hooks.
-    scene_sample_.resize(fields.size());
+    if (writer && fields.size() < 64 && (sampled_mask >> fields.size())) return {};
+    scene_sample_.resize(writer ? std::bitset<64>(sampled_mask).count() : fields.size());
+    size_t count = 0;
     for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (writer && !(sampled_mask & (uint64_t{1} << i))) continue;
         const auto& value = sample[i];
-        auto& converted = scene_sample_[i];
+        auto& converted = scene_sample_[count++];
         if (!(integer_fields & (uint64_t{1} << i))) {
             if (!value_of(fields[i], value, converted)) return {};
             continue;
@@ -961,43 +986,77 @@ std::optional<NetcodeGame::ReplicaChange> NetcodeGame::sync_scene_sample(int64_t
         }
     }
     netcode::Values applied;
-    const int mode = game_->sync_replica(id, scene_sample_, applied, forecast);
+    uint64_t corrections = 0;
+    uint64_t recheck = 0;
+    int mode;
+    if (writer) {
+        corrections = game_->sync_sampled_fields(id, *writer, sampled_mask, scene_sample_, applied, &recheck);
+        mode = corrections ? 1 : 0;
+    } else {
+        mode = game_->sync_replica(id, scene_sample_, applied, forecast);
+    }
     if (!mode) return {};
     Array out;
-    out.resize(applied.size());
-    for (std::size_t i = 0; i < applied.size(); ++i) out[i] = netcode_godot::field_value(applied[i]);
-    return ReplicaChange{std::move(out), g.clock().seconds() - g.clock().object_time(obj->sample_tick), mode == 2};
-}
-int64_t NetcodeGame::replica_epoch(int64_t id, bool local_only) const {
-    auto* game = game_ ? game_->active() : nullptr;
-    if (!game || !game->object(id)) return -1;
-    const auto* grant = game->writers().grant(id);
-    if (local_only) {
-        const auto writer = grant ? grant->writer : game->writers().default_writer();
-        if (writer != game->local()) return -1;
-        const auto* identity = game->host() ? game->world().identity(id) : nullptr;
-        if (identity && identity->grant_creator) return -1;
+    out.resize(fields.size());
+    for (size_t i = 0, source = 0; i < fields.size(); ++i) {
+        if (!corrections || ((corrections | recheck) & (uint64_t{1} << i)))
+            out[i] = netcode_godot::field_value(applied[source++]);
     }
-    return grant ? grant->epoch : 0;
+    return ReplicaChange{std::move(out), g.clock().seconds() - g.clock().object_time(obj->sample_tick), mode == 2, corrections, recheck};
+}
+
+netcode::ScriptGame::ReplicaIdentity NetcodeGame::replica_identity(int64_t id, bool local_only) const {
+    if (!game_ || id <= 0 || id > UINT32_MAX) return {};
+    return game_->replica_identity(id, local_only);
+}
+
+PackedInt64Array NetcodeGame::script_replica_identity(int64_t id, bool local_only) const {
+    const auto grant = replica_identity(id, local_only);
+    PackedInt64Array result;
+    if (grant.round) {
+        result.push_back(static_cast<int64_t>(grant.round));
+        result.push_back(grant.writer);
+        result.push_back(grant.epoch);
+        result.push_back(grant.term);
+    }
+    return result;
+}
+
+Dictionary NetcodeGame::sync_script_fields(int64_t id, const Array& sampled, int64_t mask, const PackedInt64Array& grant) {
+    Dictionary result;
+    if (grant.size() != 4) return result;
+    const netcode::ScriptGame::ReplicaIdentity writer{uint64_t(grant[0]), uint32_t(grant[1]), uint32_t(grant[2]), uint32_t(grant[3])};
+    if (auto change = sync_scene_replica(id, sampled, false, uint64_t(mask), &writer)) {
+        result["fields"] = change->fields;
+        result["mask"] = static_cast<int64_t>(change->corrections);
+        result["recheck"] = static_cast<int64_t>(change->recheck);
+        result["age"] = change->age;
+        result["baseline"] = false;
+    }
+    return result;
 }
 
 NetcodeGame::ReceivedReplica NetcodeGame::take_received_replica(
-    int64_t id, uint64_t integer_fields, std::pmr::vector<Variant>& fields, bool check_pending_creator) {
+    int64_t id, uint64_t integer_fields, std::pmr::vector<Variant>& fields, bool check_pending_creator, bool require_baseline) {
     if (!available() || stepping_) return {};
     const auto update = check_pending_creator ? game_->receive_native_replica_view(id) : game_->receive_replica_view(id);
     if (!update.values) return {0, false, update.role};
     // Convert borrowed Core values before the binding invokes any script setter.
     fields.clear();
-    fields.reserve(update.values->size());
-    for (std::size_t i = 0; i < update.values->size(); ++i) {
+    const auto count = update.values->size();
+    const auto mask = require_baseline ? (count == 64 ? UINT64_MAX : (uint64_t{1} << count) - 1) : update.mask;
+    fields.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
         const auto bit = uint64_t{1} << i;
-        if (!(update.mask & bit)) continue;
+        if (!(mask & bit)) continue;
         const auto& field = (*update.values)[i];
         if (integer_fields & bit) {
             const auto* bytes = std::get_if<netcode::Bytes>(&field);
             uint64_t bits;
-            // Leave earlier fields available if a malformed integer stops the apply pass.
-            if (!bytes || bytes->size() != sizeof(bits) || !netcode::Reader(*bytes).u64(bits)) break;
+            if (!bytes || bytes->size() != sizeof(bits) || !netcode::Reader(*bytes).u64(bits)) {
+                fields.clear();
+                return {0, false, update.role, true};
+            }
             int64_t value;
             std::memcpy(&value, &bits, sizeof(value));
             fields.emplace_back(value);
@@ -1005,7 +1064,7 @@ NetcodeGame::ReceivedReplica NetcodeGame::take_received_replica(
             fields.push_back(netcode_godot::field_value(field));
         }
     }
-    return {update.mask, update.baseline};
+    return {mask, update.baseline || require_baseline, update.role};
 }
 
 bool NetcodeGame::submit_fields(int64_t id,const Array& values) {

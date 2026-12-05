@@ -13,6 +13,8 @@ var game: NetcodeGame
 var object_id := 0
 var body_adapter
 var initialized := false
+var _baseline_identity := PackedInt64Array()
+var _baseline_generation := 0
 var _binding_generation := 0
 var _body_custom:Array=[]
 var _node_paths: Dictionary[NodePath, NodePath] = {}
@@ -57,6 +59,7 @@ func unbind() -> void:
     body_adapter = null
     object_id = 0
     initialized = false
+    _baseline_identity.clear()
     _body_custom.clear()
     _node_paths.clear()
     _member_names.clear()
@@ -127,8 +130,16 @@ func sample_fields() -> Array:
         if generation != _binding_generation: return []
     return fields
 
+static func _begin_baseline(replica: NetcodeReplicatedObject) -> void:
+    replica.initialized = false
+    replica._baseline_identity = replica.game._replica_identity(replica.object_id, false)
+    replica._baseline_generation += 1
+
 func _before_apply(_baseline: bool) -> void:
     pass
+
+func _same_baseline(identity: PackedInt64Array) -> bool:
+    return not identity.is_empty() and identity == game._replica_identity(object_id, false)
 
 func _equal_member(_path: NodePath) -> void:
     pass
@@ -164,11 +175,15 @@ func _apply_fields(sampled: Array, fields: Array, offset: int, baseline: bool, s
     return complete
 
 func _physics_process(_dt: float) -> void:
+    _step_replica()
+
+func _step_replica(writer := PackedInt64Array()) -> void:
     if game == null or Engine.is_editor_hint(): return
     var generation := _binding_generation
     var body := replication_root() if body_adapter != null else null
     var sampled := _sample_for_sync()
     if sampled.is_empty() or generation != _binding_generation: return
+    if not writer.is_empty() and writer != game._replica_identity(object_id, true): return
     var change := game.sync_replica(object_id,sampled,body_adapter != null)
     if change.is_empty():
         if body_adapter!=null and not _body_custom.is_empty() and sampled.slice(7)!=_body_custom:
@@ -177,22 +192,29 @@ func _physics_process(_dt: float) -> void:
                 _before_apply(false)
                 _apply_fields(sampled.slice(7), _body_custom, 0, false)
         return
+    if change.baseline: NetcodeReplicatedObject._begin_baseline(self)
+    var identity := _baseline_identity
     _before_apply(change.baseline)
+    if generation != _binding_generation: return
     var fields: Array = change.fields
     if body_adapter != null:
         _body_custom=fields.slice(7)
-        var snap: bool = change.baseline
-        if teleport_distance > 0 and sampled[0].distance_to(fields[0]) > teleport_distance: snap = true
-        var angle: float
-        if body is RigidBody3D: angle = sampled[1].angle_to(fields[1])
-        else: angle = absf(angle_difference(sampled[1],fields[1]))
-        if teleport_angle_degrees > 0 and rad_to_deg(angle) > teleport_angle_degrees: snap = true
-        if snap: body_adapter.generation = ~int(fields[5])
-        teleport_generation = fields[5]
-        phase = fields[6]
-        body_adapter.apply(body,fields,change.age)
+        _apply_motion(body, sampled, fields, change.baseline, change.age)
+        if generation != _binding_generation: return
     var offset := 7 if body_adapter != null else 0
     var complete := _apply_fields(sampled, fields, offset, change.baseline, body_adapter != null)
     if generation != _binding_generation: return
-    initialized = complete
+    initialized = complete and (not change.baseline or _same_baseline(identity))
     if not initialized: game.unbind_replica(object_id)
+
+func _apply_motion(body: Node, sampled: Array, fields: Array, baseline: bool, age: float) -> void:
+    var snap: bool = baseline
+    if teleport_distance > 0 and sampled[0].distance_to(fields[0]) > teleport_distance: snap = true
+    var angle: float
+    if body is RigidBody3D: angle = sampled[1].angle_to(fields[1])
+    else: angle = absf(angle_difference(sampled[1],fields[1]))
+    if teleport_angle_degrees > 0 and rad_to_deg(angle) > teleport_angle_degrees: snap = true
+    if snap: body_adapter.generation = ~int(fields[5])
+    teleport_generation = fields[5]
+    phase = fields[6]
+    body_adapter.apply(body,fields,age)

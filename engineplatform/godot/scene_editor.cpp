@@ -21,7 +21,7 @@
 using namespace godot;
 
 namespace {
-const char* options[] = {"properties", "client_writable", "smooth_properties", "angle_properties", "limits"};
+const char* options[] = {"properties", "client_writable", "smooth_properties", "angle_properties", "limits", "property_sync_intervals"};
 
 bool is_replica(Node* node)
 {
@@ -64,7 +64,8 @@ Variant without(const Variant& options, const NodePath& path)
 Variant copy_option(const Variant& value)
 {
     if (value.get_type() == Variant::DICTIONARY) return Dictionary(value).duplicate();
-    return Array(value).duplicate();
+    if (value.get_type() == Variant::ARRAY) return Array(value).duplicate();
+    return value;
 }
 
 Dictionary choices(Node* node)
@@ -258,6 +259,7 @@ void NetcodeFieldPanel::_bind_methods()
     ClassDB::bind_method(D_METHOD("_open_picker"), &NetcodeFieldPanel::open_picker);
     ClassDB::bind_method(D_METHOD("_mode", "mode", "path"), &NetcodeFieldPanel::mode);
     ClassDB::bind_method(D_METHOD("_capacity", "value", "path"), &NetcodeFieldPanel::capacity);
+    ClassDB::bind_method(D_METHOD("_interval_changed", "value"), &NetcodeFieldPanel::interval_changed);
 }
 
 void NetcodeFieldPanel::_notification(int what)
@@ -309,7 +311,9 @@ Variant NetcodeFieldPanel::option(const StringName& key) const
     if (!sync) return replica->get(key);
     const auto config = sync->get_replication_config();
     if (config.is_valid() && key != StringName("client_writable")) return config->get(key);
-    return key == StringName("limits") ? Variant(Dictionary()) : Variant(TypedArray<NodePath>());
+    if (key == StringName("sync_interval_frames")) return 1;
+    if (key == StringName("limits") || key == StringName("property_sync_intervals")) return Dictionary();
+    return TypedArray<NodePath>();
 }
 
 void NetcodeFieldPanel::apply(const String& label, const Dictionary& changes)
@@ -395,10 +399,33 @@ void NetcodeFieldPanel::remove(const NodePath& path)
     apply(String::utf8("移除同步属性"), changes);
 }
 
+void NetcodeFieldPanel::interval_changed(double value)
+{
+    if (!get_replica()) return;
+    const auto previous = option("sync_interval_frames");
+    if (previous.get_type() != Variant::INT || int(previous) == int(value)) return;
+    Dictionary changes;
+    changes["sync_interval_frames"] = int(value);
+    apply(String::utf8("修改属性采集间隔"), changes);
+}
+
+void NetcodeFieldPanel::field_interval_changed(double value, const NodePath& path)
+{
+    auto intervals = Dictionary(without(option("property_sync_intervals"), path));
+    if (value > 0) intervals[path] = int(value);
+    Dictionary changes;
+    changes["property_sync_intervals"] = intervals;
+    apply(String::utf8("修改单个属性的同步间隔"), changes);
+}
+
 void NetcodeFieldPanel::refresh()
 {
     auto* replica = get_replica();
     if (!is_inside_tree() || !replica || !rows_) return;
+    const auto interval = option("sync_interval_frames");
+    get_node<Control>(NodePath("Interval"))->set_visible(interval.get_type() == Variant::INT);
+    if (interval.get_type() == Variant::INT)
+        get_node<SpinBox>(NodePath("Interval/Frames"))->set_value_no_signal(int(interval));
     const auto children = rows_->get_children();
     for (int64_t i = 0; i < children.size(); ++i) {
         auto* child = static_cast<Node*>(static_cast<Object*>(children[i]));
@@ -408,6 +435,9 @@ void NetcodeFieldPanel::refresh()
     const bool native = Object::cast_to<NetcodeReplicator>(replica);
     const Array automatic = replica->call("_auto_paths");
     auto paths = automatic.duplicate();
+    const Dictionary overrides = option("property_sync_intervals");
+    Dictionary intervals;
+    for (const auto& key : Array(overrides.keys())) intervals[path_key(key)] = overrides[key];
     for (const auto* key : options) paths.append_array(keys(option(key)));
     Dictionary seen;
     for (int64_t i = 0; i < paths.size(); ++i) {
@@ -422,6 +452,14 @@ void NetcodeFieldPanel::refresh()
         title->set_tooltip_text(String(path));
         title->set_h_size_flags(Control::SIZE_EXPAND_FILL);
         rows_->add_child(title);
+
+        auto* frames = memnew(SpinBox);
+        frames->set_max(INT32_MAX);
+        frames->set_value(intervals.get(label, 0));
+        frames->set_editable(valid);
+        frames->set_tooltip_text(String::utf8("0 继承节点或资源的采集间隔，1 每帧采集，其他正整数按指定物理帧数采集。"));
+        frames->connect("value_changed", callable_mp(this, &NetcodeFieldPanel::field_interval_changed).bind(path));
+        rows_->add_child(frames);
 
         const auto kind = NetcodeFieldPicker::kind_for(replica, path);
         const auto wire = NetcodeSceneBinding::wire_kind(kind);

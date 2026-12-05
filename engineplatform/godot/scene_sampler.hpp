@@ -1,5 +1,6 @@
 #pragma once
 
+#include "state/layout.hpp"
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
@@ -12,6 +13,8 @@ public:
     bool configure(const godot::TypedArray<godot::StringName>& members,
                    const godot::PackedByteArray& kinds, const godot::PackedInt32Array& caps);
     godot::Array sample(godot::Object* root, const godot::Callable& encode_collection);
+    bool configure_intervals(int64_t object, int64_t frame, int default_frames, const godot::PackedInt32Array& overrides);
+    int64_t take_due_fields(int64_t frame);
 
 protected:
     static void _bind_methods();
@@ -32,4 +35,5 @@ private:
     static godot::Variant sample_dictionary(Field& field, const godot::Variant& value,
                                             const godot::Callable& encode_collection);
     std::vector<Field> fields_;
+    netcode::FieldSamplingSchedule schedule_;
 };

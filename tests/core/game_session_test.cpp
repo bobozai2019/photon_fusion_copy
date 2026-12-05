@@ -43,7 +43,8 @@ void test_gameplay_methods() {
 void test_replica_write_layout() {
     std::istringstream text(
         "schema 1 1 Partial\nint 1 . first\nint 2 . coordinator\nint 3 . last\n"
-        "schema 2 1 Full\nint 1 . value\n");
+        "schema 2 1 Full\nint 1 . value\n"
+        "schema 3 1 Chain\nint 1 . early\nint 2 . trigger\nint 3 . writable\nint 4 . later\n");
     const ReplicationLayout layout(text);
     auto server = std::make_unique<MemoryTransport>();
     auto peer = std::make_unique<MemoryTransport>();
@@ -57,6 +58,7 @@ void test_replica_write_layout() {
     for (auto* game : {&host, &guest}) {
         check(game->model(1, {1, 3}, ClaimMode::Transaction, 0), "register non-contiguous writable fields");
         check(game->model(2, {1}, ClaimMode::Dynamic, 0), "register fully writable schema");
+        check(game->model(3, {3}, ClaimMode::Transaction, 0), "register setter chain layout");
     }
     guest.set_snapshot_change_events(false);
     TimePoint now{};
@@ -72,7 +74,9 @@ void test_replica_write_layout() {
     const Values initial{std::int32_t(1), std::int32_t(2), std::int32_t(3)};
     const auto partial = host.session().world().spawn(1, host.session().local(), initial);
     const auto full = host.session().world().spawn(2, host.session().local(), {std::int32_t(4)});
-    check(partial && full, "spawn both write layouts");
+    const Values chain_values(4, std::int32_t(0));
+    const auto chain = host.session().world().spawn(3, host.session().local(), chain_values);
+    check(partial && full && chain, "spawn all write layouts");
     const auto local_replica = host.receive_native_replica_view(full);
     check(local_replica.role == ScriptGame::ReplicaRole::Writer && !local_replica.values,
           "native replica step identified the local writer");
@@ -88,16 +92,39 @@ void test_replica_write_layout() {
     advance();
     const auto guest_id = guest.session().local();
     check(host.session().writers().assign(partial, guest_id, host.session().tick()) &&
-          host.session().writers().assign(full, guest_id, host.session().tick()), "delegate both layouts");
+          host.session().writers().assign(full, guest_id, host.session().tick()) &&
+          host.session().writers().assign(chain, guest_id, host.session().tick()), "delegate all layouts");
     advance();
     check(guest.sync_replica(partial, initial, applied) == 2 && applied == initial,
           "apply partial-layout authority baseline");
     check(guest.sync_replica(full, {std::int32_t(4)}, applied) == 2, "apply fully writable authority baseline");
+    check(guest.sync_replica(chain, chain_values, applied) == 2, "install setter chain baseline");
+    std::uint64_t recheck = 0;
+    const auto chain_identity = guest.replica_identity(chain, true);
+    check(guest.sync_sampled_fields(chain, chain_identity, 2, {std::int32_t(42)}, applied, &recheck) == 2 &&
+          recheck == 8 && applied == Values(2, std::int32_t(0)),
+          "recheck later read-only fields without reading earlier or writable fields");
+    check(!guest.sync_sampled_fields(chain, chain_identity, 2, {std::int32_t(0)}, applied, &recheck) &&
+          !recheck && applied.empty(), "unchanged partial samples need no rechecks");
+    const auto identity = guest.replica_identity(partial, true);
+    auto stale = identity;
+    ++stale.round;
+    check(!guest.sync_sampled_fields(partial, stale, 1, {std::int32_t(80)}, applied) &&
+          *guest.writer_replica_sample(partial) == initial, "reject stale partial capture");
+    check(!guest.sync_sampled_fields(partial, identity, 5, {std::int32_t(80)}, applied) &&
+          *guest.writer_replica_sample(partial) == initial, "reject truncated partial capture atomically");
+    check(!guest.sync_sampled_fields(partial, identity, 4, {Bytes{1}}, applied) &&
+          *guest.writer_replica_sample(partial) == initial, "reject invalid partial field without advancing cursor");
+    check(guest.sync_sampled_fields(partial, identity, 6, {std::int32_t(99), std::int32_t(6)}, applied) == 2 &&
+          applied == Values{std::int32_t(2)} &&
+          *guest.writer_replica_sample(partial) == Values{std::int32_t(1), std::int32_t(2), std::int32_t(6)},
+          "partial writer capture keeps omitted slot and returns only the read-only correction");
     const Values expected{std::int32_t(5), std::int32_t(2), std::int32_t(6)};
     check(guest.sync_replica(partial, {std::int32_t(5), std::int32_t(99), std::int32_t(6)}, applied) == 1 &&
           applied == expected, "correct coordinator field and preserve writable slot order");
     check(guest.sync_replica(full, {std::int32_t(7)}, applied) == 0 && applied.empty(),
           "fully writable capture needs no apply");
+    const auto full_identity = guest.replica_identity(full, true);
     const auto sequence = guest.session().writers().grant(full)->sample.sequence;
     check(guest.sync_replica(full, {Bytes{7}}, applied) == 0 &&
           guest.session().writers().grant(full)->sample.sequence == sequence,
@@ -120,11 +147,18 @@ void test_replica_write_layout() {
     check(!proxy_delta.baseline && proxy_delta.mask == 4 && proxy_delta.values && *proxy_delta.values == changed,
           "borrowed sparse delta keeps the value at its schema index");
 
+    const Values canonical{std::int32_t(5), std::int32_t(77), std::int32_t(8)};
+    check(host.session().authority().capture(partial, canonical, host.session().tick()), "advance a coordinator-owned field");
+    advance();
+    check(guest.sync_sampled_fields(partial, identity, 1, {std::int32_t(5)}, applied) == 2 &&
+          applied == Values{std::int32_t(77)}, "unchanged writable sample still corrects an omitted read-only field");
     check(host.session().writers().assign(full, host.session().local(), host.session().tick()), "reclaim full layout");
     advance();
     std::uint64_t mask = 0;
     check(guest.receive_replica(full, applied, mask) == 2 && mask == 1 && applied == Values{std::int32_t(7)},
           "observer sees the reclaimed writer baseline");
+    check(!guest.sync_sampled_fields(full, full_identity, 1, {std::int32_t(88)}, applied) &&
+          guest.session().object(full)->values == Values{std::int32_t(7)}, "stale writer cannot partially write after reclaim");
     const auto snapshot = guest.session().object(full)->revision;
     check(guest.receive_replica(full, applied, mask) == 0 && mask == 0, "stable observer needs no new application");
     check(guest.session().writers().request(full) && guest.submit(full, {std::int32_t(11)}), "queue predicted claim and write");

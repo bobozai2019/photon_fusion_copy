@@ -7,6 +7,21 @@ Godot 的场景组件可从节点属性直接生成下述字段模板。[Godot �
 
 `ReplicationLayout` 以稳定字段号标识值。两端使用相同模板版本和字段布局，注册时检查单对象按声明容量计算的最大包长。现行编码共 16 类，原有九类保留编号。[字段编码](../../core/state/value.cpp) · [配置解析](../../core/state/layout.cpp)
 
+Core 字段绑定的 `sync_interval_frames` 表示持权端的采集间隔。字段值 0 继承对象默认值，对象默认值为 1 帧。布局的 `schema` 和字段行末都可写间隔，省略时兼容已有布局。下面的对象每帧采集位置，每 6 帧采集血量，每 4 帧采集其余字段。
+
+```text
+schema 7 1 Enemy sync_interval_frames=4
+vec2 1 . position sync_interval_frames=1
+int 2 . hp sync_interval_frames=6
+int 3 . target
+```
+
+使用声明式布局的调用方为每个本地对象保留一份 `layout.sampling_schedule(schema, object, frame)`。场景资源也可直接向 `FieldSamplingSchedule::configure` 提交默认间隔和按布局顺序排列的覆盖值。写端安装当前代次的完整基线后，用单调递增的本地帧号调用 `take_due(frame)`，只读取返回掩码中置位的字段。若跳过若干帧，下一次调用只返回当时已到期的字段，每个字段至多出现一次。帧号由引擎提供，网络服务 tick 和发包时间由会话推进。间隔属于本地绑定，不参与线协议的字段身份。[Core 接口](../../core/state/layout.hpp)
+
+对象同时指定网络 tick 间隔时，设置 `set_tick_interval` 并调用 `take_due(frame, tick)`。字段没有到期时保留本次 tick 机会；取得非空掩码时计入一次采集，即使值没有改变或本次读取失败。新基线绕过两个间隔。
+
+部分采集按掩码位序向 Core 提交值。Core 核对对象当前局次、写者、授权代次和会话任期，以当前写者游标补齐缺项。客端只读字段使用权威值，只有需要纠正的字段返回给绑定。场景在 getter 期间解绑或写权改变时，整次采集失效。[部分提交](../../core/session/script_game.hpp)
+
 | 字段 | 模板写法 | 约定 |
 |---|---|---|
 | 标量 | `float`、`flag`、`int` | 有限单精度数、布尔值、有符号 32 位整数 |

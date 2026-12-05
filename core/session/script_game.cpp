@@ -213,6 +213,79 @@ bool ScriptGame::model(SchemaId schema, std::vector<FieldId> ids, ClaimMode mode
     }
     return true;
 }
+ScriptGame::ReplicaIdentity ScriptGame::replica_identity(ObjectId id, bool local_writer_only) {
+    auto* game = active();
+    if (!game || !game->round() || !game->object(id)) return {};
+    auto& authority = game->writers();
+    const auto* grant = authority.grant(id);
+    const auto writer = grant ? grant->writer : authority.default_writer();
+    if (local_writer_only) {
+        const auto* identity = game->host() ? game->world().identity(id) : nullptr;
+        if (writer != game->local() || (identity && identity->grant_creator)) return {};
+    }
+    return {game->round(), writer, grant ? grant->epoch : 0, game->term()};
+}
+
+const Values* ScriptGame::writer_replica_sample(ObjectId id) {
+    const auto identity = replica_identity(id, true);
+    const auto cursor = replicas_.find(id);
+    if (!identity.round || cursor == replicas_.end() || cursor->second.round != identity.round ||
+        cursor->second.writer != identity.writer || cursor->second.epoch != identity.epoch) return nullptr;
+    return &cursor->second.previous;
+}
+
+std::uint64_t ScriptGame::sync_sampled_fields(ObjectId id, const ReplicaIdentity& expected, std::uint64_t mask,
+                                               const Values& sampled, Values& corrections, std::uint64_t* recheck) {
+    corrections.clear();
+    if (recheck) *recheck = 0;
+    if (!mask || !expected.round || !(replica_identity(id, true) == expected)) return 0;
+    const auto cursor = replicas_.find(id);
+    if (cursor == replicas_.end() || cursor->second.round != expected.round ||
+        cursor->second.writer != expected.writer || cursor->second.epoch != expected.epoch) return 0;
+    const auto& previous = cursor->second.previous;
+    if (previous.size() < 64 && (mask >> previous.size())) return 0;
+    // Most checks find a steady field. Avoid copying the other fields (including collections) on that path.
+    Values merged;
+    std::size_t source = 0;
+    for (std::size_t i = 0; i < previous.size(); ++i) {
+        if (!(mask & (std::uint64_t{1} << i))) continue;
+        if (source == sampled.size()) return 0;
+        const auto& value = sampled[source++];
+        if (previous[i] == value) continue;
+        if (merged.empty()) merged = previous;
+        merged[i] = value;
+    }
+    if (source != sampled.size()) return 0;
+    if (merged.empty()) {
+        auto& game = session();
+        const auto* object = game.object(id);
+        const auto layout = write_layouts_.find(object->schema);
+        if (game.host() || layout == write_layouts_.end()) return 0;
+        const auto& read_only = layout->second.read_only_indices;
+        if (std::none_of(read_only.begin(), read_only.end(),
+                         [&](std::size_t i) { return previous[i] != object->values[i]; })) return 0;
+        merged = previous;
+    }
+
+    Values applied;
+    if (sync_replica(id, merged, applied) != 1) return 0;
+    std::uint64_t changed = 0;
+    // sync_replica produces writer corrections only for a mixed layout on a delegated writer.
+    const auto& read_only = write_layouts_.at(session().object(id)->schema).read_only_indices;
+    for (const auto i : read_only) {
+        const auto bit = std::uint64_t{1} << i;
+        if (applied[i] != merged[i]) {
+            changed |= bit;
+        } else if (recheck && changed) {
+            *recheck |= bit;
+        } else {
+            continue;
+        }
+        corrections.push_back(std::move(applied[i]));
+    }
+    return changed;
+}
+
 int ScriptGame::sync_replica(ObjectId id,const Values& sample,Values& applied,bool forecast) {
     applied.clear();
     auto* g=active();

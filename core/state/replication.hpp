@@ -16,6 +16,8 @@ using SchemaId = std::uint16_t;
 using Tick = std::uint32_t;
 using SceneId = std::uint32_t;
 enum class InterestKind { Global, Area, User, Inherit };
+bool update_period_elapsed(ObjectId id, Tick now, Tick last_sent, std::uint16_t divisor);
+
 struct Distribution {
     InterestKind kind = InterestKind::Global;
     std::uint64_t key = 0;
@@ -74,6 +76,7 @@ public:
     bool set_interest(Peer peer, SceneId scene, std::optional<std::set<ObjectId>> selected = {});
     bool subscribe(Peer peer, InterestKind kind, std::set<std::uint64_t> keys);
     bool subscribe_rates(Peer peer, InterestKind kind, std::map<std::uint64_t, std::uint16_t> keys);
+    bool set_send_divisor(ObjectId object, std::uint16_t divisor);
     bool set_distribution(ObjectId object, Distribution distribution);
     bool set_quantum(SchemaId schema, FieldId field, float quantum);
     void enable_quantization(Peer peer, bool enabled);

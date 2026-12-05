@@ -50,6 +50,14 @@ SITES = {
         (0x459D29, "FusionCore::Client::IsOwner"),
         (0x459E2C, "FusionCore::Client::SendRpcInternal"),
     ],
+    "Property send scheduling": [
+        (0x1A34F5, "FusionCore::Client::SetLocalSendRate"),
+        (0x464193, "FusionCore::Client::PacketQueue"),
+        (0x4633D4, "FusionCore::Notify::Connection::CanQueue"),
+        (0x4635C7, "FusionCore::Client::WriteObjectRoot"),
+        (0x462DAC, "FusionCore::Client::CheckForMutatedState"),
+        (0x462DBF, "FusionCore::Client::WriteDirtyWords"),
+    ],
     "String heap / clock": [
         (0x45294B, "FusionCore::NetworkedStringHeap::AllocateString"),
         (0x45296B, "FusionCore::NetworkedStringHeap::FreeHandle"),

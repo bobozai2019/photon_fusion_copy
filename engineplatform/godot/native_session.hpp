@@ -152,6 +152,7 @@ private:
         netcode::ClaimMode mode;
         godot::PackedInt64Array user_keys;
         bool spatial;
+        uint16_t update_interval;
     };
     struct Instance {
         uint32_t template_id;

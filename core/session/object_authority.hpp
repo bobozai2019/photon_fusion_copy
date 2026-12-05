@@ -63,6 +63,7 @@ public:
     void detach(Peer peer, Tick now);
     void forget(ObjectId object);
     void unobserve(ObjectId object);
+    void set_local_send_divisor(ObjectId object, std::uint16_t divisor);
     bool supports(PlayerId player, SchemaId schema) const;
     bool supports_claims(Peer peer) const { return claim_peers_.count(peer) != 0; }
 
@@ -184,6 +185,7 @@ private:
     std::optional<Tick> word_state_probe_;
     bool state_batches_ = false;
     std::optional<Tick> state_batch_probe_;
+    std::unordered_map<ObjectId, std::uint16_t> send_divisors_;
     std::map<ObjectId, WordState> writable_words_;
     std::map<ObjectId, Words> accepted_words_;
     Words sampled_words_;

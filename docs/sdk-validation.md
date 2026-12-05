@@ -1,10 +1,36 @@
 # Windows x64 SDK 验收
 
+## 选择要验收的 SDK
+
+先确定要验证的制品，再读取它自己的构建标识。表中的版本为 2026-11-30 本工作区实读值，后续重建或发布后以制品内容为准。
+
+| 来源 | 位置 | 本次核对 |
+| --- | --- | --- |
+| 开发安装 | `out/install/win-x64-msvc-mt/Release/` | Core `090b3f587fe5a5df`，Godot `090b3f587fe5a5df/cbf5e42faf86fa66`。Unity 和 Cocos 安装仍分别为 `929c4f1663907b23/d155c48545cdd908`、`929c4f1663907b23/4af80b708c71ecbb`。单平台更新后，可按标识核对 Core 依赖 |
+| 滚动发布 | `out/packages/<产品>-win-x64/current/` | Core 与 Cocos 归档使用 `7c86097d5ebf426f`，Godot 原生包为 `5ce4ee1e67e62812/cbd0dce8d269280e`。解包或读取归档内 `build-id.txt` 确认实际版本 |
+| 示例随附 | 同级示例仓的 `sync-lab/addons/netcode` 与 `horde-survivors-3d/addons/netcode` | 两份 Godot 原生插件均为 `090b3f587fe5a5df/cbf5e42faf86fa66` |
+| 示例锁定 | 同级示例仓的 `sdk-lock.json` | 净装验证按锁文件的校验值选包。新打包轮换 `current` 后，锁定值仍按锁文件读取 |
+
+复核当前开发源码时，在框架仓运行以下命令。Godot 原生与兼容构建共用安装目录。用示例仓自带 SDK 时，将 `--addon` 换为对应项目的 `addons/netcode`。
+
+```powershell
+python -B tools/build.py core
+python -B tools/build.py godot --core-prefix out/install/win-x64-msvc-mt/Release/core --godot-native-only
+Get-Content out/install/win-x64-msvc-mt/Release/godot/addons/netcode/build-id.txt
+python -B tools/verify_godot_native.py --addon out/install/win-x64-msvc-mt/Release/godot/addons/netcode --case shared
+```
+
+在同级示例仓库根目录对同一个开发安装跑 sync-lab。结果中的 `sdk_build_id` 对应本次实际测试的插件。[sync-lab 验证说明](../../examples/sync-lab/README.md)
+
+```powershell
+python -B tools/verify_sync_lab.py 1024 --sdk ../netcode/out/install/win-x64-msvc-mt/Release/godot/addons/netcode --seconds 36 --require-proxy-changes
+```
+
 ## 逐 word 修复版开发安装
 
 源码改动已分别提交到 `netcode` 的 `9828d9e` 和示例仓的 `25925e5`。提交内容在独立工作树中通过 Core 9 项测试，车场 `match` 和 `prediction` 分别在修复版和上一发布版 Core 下通过。上一发布版 Core 为 `7c86097d5ebf426f`。[提交与回归范围](roadmap.md#godot-原生节点与-sync-lab)
 
-2026-11-25 验收的 Windows x64 Release 开发安装使用 Core `929c4f1663907b23` 构建三个平台 SDK。路径以框架仓库根目录为准。平台本身的构建标识位于斜杠之后。使用 `build-id.txt` 可复核实际安装的版本。
+2026-11-25 验收的 Windows x64 Release 开发安装使用 Core `929c4f1663907b23` 构建三个平台 SDK。下表记录当时的安装位置和结果。精确复现时，使用保留的同标识制品，或在独立检出中按对应提交重建后核对 `build-id.txt`。安装表同名路径可被后续构建更新。
 
 | 产品 | 本地安装路径 | 已核实的验证范围 |
 | --- | --- | --- |
@@ -13,19 +39,7 @@
 | Unity | `out/install/win-x64-msvc-mt/Release/unity` | `929c4f1663907b23/d155c48545cdd908`。Release SDK 构建通过 |
 | Cocos2d-x | `out/install/win-x64-msvc-mt/Release/cocos` | `929c4f1663907b23/4af80b708c71ecbb`。Release SDK 构建通过 |
 
-复建开发版时，在框架仓库根目录运行以下命令。Godot 的原生与兼容构建共用同一个安装目录。
-
-```powershell
-python -B tools/build.py core
-python -B tools/build.py godot --core-prefix out/install/win-x64-msvc-mt/Release/core --godot-native-only
-python -B tools/verify_godot_native.py --case shared
-```
-
-在同级示例仓库根目录用 `--sdk` 指向开发安装。已核实 1024 档客机持续推进 1023 个远端对象，AOI 可见数依次为 1024、524、524、1024。2026-11-26 另用随附插件和表中 Godot 开发插件跑了四间全量可见的无窗口双人房，记录了同步字节和节点耗时。双窗口帧率需在渲染负载相同的条件下另测。[每球 8 属性与 1024 球开销](../task/godot-platform/验收/sync-lab单球同步开销.md) · [sync-lab 运行说明](../../examples/sync-lab/README.md#验证逐-word-开发版)
-
-```powershell
-python -B tools/verify_sync_lab.py 1024 --sdk ../netcode/out/install/win-x64-msvc-mt/Release/godot/addons/netcode --seconds 36 --require-proxy-changes
-```
+该历史构建的 1024 档客机持续推进了 1023 个远端对象，AOI 可见数依次为 1024、524、524、1024。2026-11-26 另用当时随附的插件和表中 Godot 开发插件跑了四间全量可见的无窗口双人房，记录同步字节和节点耗时。运行对照时，用上节命令的 `--sdk` 指向已核对标识的历史插件目录。[每球 8 属性与 1024 球开销](../task/godot-platform/验收/sync-lab单球同步开销.md) · [sync-lab 运行说明](../../examples/sync-lab/README.md#验证逐-word-开发版)
 
 ## 2026-11-25 随附 Godot 原生包与 sync-lab
 
@@ -59,7 +73,7 @@ Core、TCP、Godot、Unity 和 Cocos 的 Windows x64 Release 验收已归档。[
 
 ## 复现
 
-在 SDK 仓根执行以下命令。工具默认使用本机 VS 2026，可显式提供 CMake、Cocos 源码或 godot-cpp 路径。
+在 SDK 仓根执行以下命令，构建候选包并用显式路径验证新生成的 Core 归档。工具默认使用本机 VS 2026，可显式提供 CMake、Cocos 源码或 godot-cpp 路径。
 
 ```powershell
 python -B tools/build.py all --package
@@ -69,7 +83,7 @@ python -B tests/integration/test_artifacts.py
 
 示例消费脚本按[当前示例依赖锁](../../examples/sdk-lock.json)查找归档。Core 与 Cocos 必须来自同一 Core 构建。Cocos 根目录的 `build-id.txt` 包含其依赖的 Core 标识，可与 Core 根目录的同名文件核对。
 
-在[示例仓](../../examples/README.md)根目录执行 `python -B tools/verify_sdk_install.py godot`、`python -B tools/verify_sdk_install.py unity` 和 `python -B tools/verify_cocos_install.py`。最后一条使用已配置的 Cocos 宿主引擎目标，需先构建带两种物理引擎的 Cocos 车场。可用 `--engine-build` 指定已有的宿主构建目录。
+在[示例仓](../../examples/README.md)根目录执行 `python -B tools/verify_sdk_install.py godot`、`python -B tools/verify_sdk_install.py unity` 和 `python -B tools/verify_cocos_install.py`，默认验收锁定版。验收另一个 Godot 或 Unity 候选包时，给 `verify_sdk_install.py` 传入 `--archive` 指向该包。Cocos 净装夹具使用锁定的 Core 和 Cocos 包，宿主可用 `--engine-build` 指向已启用两种物理后端的车场构建目录。[Godot 与 Unity 净装](../../examples/tools/verify_sdk_install.py) · [Cocos 净装](../../examples/tools/verify_cocos_install.py)
 
 示例仓还已通过车场的 match/prediction 两个 CTest、三组同引擎玩法双端、Godot 驾驶、插件选择器与场景绑定，以及 Shiftline 的八人入房、关卡移动、对局、重开和动作回归。旧的单仓构建树仍保存于本地，原始验收文档中的历史构建路径按当时环境理解。新游戏包由示例仓管理。
 

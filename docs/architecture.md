@@ -1,6 +1,6 @@
 # Netcode 运行时架构
 
-**框架支持多个引擎，单局只支持同引擎联机。** Godot、Unity、Cocos2d-x 各有一个平台 SDK。房主与客人运行同一游戏，使用兼容的对象模板、字段和 RPC 定义。三个 SDK 复用 C++17 Core 的会话与复制逻辑，各自在本地访问节点、脚本和物理世界。本文依据 2026-11-26 两个仓库的工作区源码，SDK 制品的实测范围按构建标识另列。[同引擎同步契约](specs/game-session.md#同引擎客户端同步) · [SDK 验收记录](sdk-validation.md)
+**框架支持多个引擎，单局只支持同引擎联机。** Godot、Unity、Cocos2d-x 各有一个平台 SDK。房主与客人运行同一游戏，使用兼容的对象模板、字段和 RPC 定义。三个 SDK 复用 C++17 Core 的会话与复制逻辑，各自在本地访问节点、脚本和物理世界。总体流程依据 2026-11-26 的源码核对。Godot 的采集、发送和兴趣配置已按 2026-11-30 的实现更新，SDK 实测范围按各自构建标识记录。[同引擎同步契约](specs/game-session.md#同引擎客户端同步) · [SDK 验收记录](sdk-validation.md)
 
 ## 系统分层
 
@@ -102,6 +102,8 @@ sequenceDiagram
 
 **Godot 有两个推进时点。** 原生房间的 `NetcodeClientProcessor` 在空闲处理帧调用 `NetcodeSession::advance`，经 `NetcodeGame` 泵送 Core。普通房间先轮询并处理收到的消息，再执行 `flush`。快照按新的会话 tick 生成。原生房间默认步长 30 ms，目录注册了预测模型时为 16 ms。已绑定的 Replicator 在内部物理回调采样持权节点或更新代理节点。一个显示帧内可能有多个物理步，因此房间推进耗时、节点同步耗时和 FPS 需要分别观察。[原生房间调度](../engineplatform/godot/native_session.cpp) · [复制节点物理回调](../engineplatform/godot/native_nodes.cpp) · [会话时钟](../core/session/game_session.hpp)
 
+**Godot 的采集和发送独立配置。** `sample_interval` 与字段覆盖以物理帧计，Core 算出到期字段，Godot 按掩码读取。`update_interval` 以房间发送步计，持权客机的节点配置用于提交给房主，房主的节点配置用于观察者下行。两个设置随对象配置，可分别调节 getter 开销和普通状态的发送机会。[Godot 配置规格](specs/godot-scene-sync.md#原生节点接入) · [上下行设置入口](../engineplatform/godot/game.cpp)
+
 | 平台 | 游戏如何接入 | 属性如何进出 Core |
 |---|---|---|
 | Godot | `Netcode` 单例开房或加入。把 `NetcodeSharedReplicator` 或 `NetcodeServerReplicator` 挂在场景对象上，用 `NetcodeReplicationConfig` 选字段，用 `NetcodeSpawner` 注册与实例化 `.tscn`。 | C++ 绑定读取本地属性。仅含普通根字段的 Shared 对象可启用 `apply_proxy_changes_only`。在已绑定、按每步同步的快路径中，一次 Core 查询即可取得角色及变化字段。稳定代理跳过 setter，首次绑定、重新取得基线或写权代次变化时完整应用。预测、刚体、插值按各自绑定处理。[小球场景](../../examples/sync-lab/netcode_global.tscn) · [属性配置](../../examples/sync-lab/netcode_orb_config.tres) |
@@ -112,7 +114,7 @@ sequenceDiagram
 
 房主按连接筛选对象。地图加载就绪、显式对象集合、父对象和依赖、区域或用户兴趣键共同决定可见性。稀疏兴趣下，构包只遍历该连接的基线集合与待退出记录。密集兴趣下顺序遍历对象表。离开兴趣区发送隐藏记录，重新进入后发送最新基线。对象真正销毁时，房主保留待确认记录，防止迟到的旧快照复活实例。[可见性与构包](../core/state/replication.cpp) · [兴趣回归](../tests/core/interest_test.cpp)
 
-可见对象还可降频。Godot 用 `NetcodeInterestArea.send_divisor` 设置区域更新周期，低频差量按稳定对象号错开发送，首次进入、重入或需重建基线的对象优先处理。房间可选 `retain_spatial_writer_interest`，让持权客人跨出订阅格后继续接收该对象，仍受地图、显式选择和依赖约束。符合条件的房主本地写者可复用本次根字段采样中的坐标更新空间格。[空间兴趣契约](specs/godot-scene-sync.md#空间兴趣与输入预测) · [Godot 空间实现](../engineplatform/godot/native_simulation.cpp)
+可见对象还可降频。客机用 `NetcodeInterestArea.send_divisor` 提交区域更新周期，房主将其与对象的 `update_interval` 合成下行除数。低频差量按稳定对象号错开发送，首次进入、重入或需重建基线的对象优先处理。房间可选 `retain_spatial_writer_interest`，让持权客人跨出订阅格后继续接收该对象，仍受地图、显式选择和依赖约束。符合条件的房主本地写者可复用本次根字段采样中的坐标更新空间格。[空间兴趣契约和算例](specs/godot-scene-sync.md#空间兴趣与输入预测) · [Core 下行合成](../core/state/replication.cpp)
 
 ## RPC、预测与房间恢复
 

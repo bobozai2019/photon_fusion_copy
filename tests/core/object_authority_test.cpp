@@ -80,6 +80,38 @@ Bytes state(RoundId round_id, ObjectId id, unsigned epoch, Tick sequence, float 
     return packet.take();
 }
 
+void test_writer_send_interval()
+{
+    Node host(1), guest(2);
+    host.link.link(guest.link);
+    host.writers.attach(1, 2);
+    host.objects.emplace(motion, Object{motion, 2, 1, 1, 1, {0.f, 0.f}});
+    guest.objects = host.objects;
+    host.writers.flush();
+    guest.receive();
+    guest.writers.flush();
+    host.receive();
+    check(host.writers.assign(motion, 2, 1), "send interval writer grant");
+    host.writers.flush();
+    guest.receive();
+    guest.writers.set_local_send_divisor(motion, 4);
+    for (Tick i = 1; i <= 16; ++i) {
+        check(guest.writers.submit(motion, 1, i, {float(i), 0.f}), "sample every step");
+        guest.writers.flush(i);
+        host.receive();
+        guest.receive();
+    }
+    check(guest.writers.submissions() == 16 && host.commits == 4, "four writer offers for sixteen samples");
+    guest.writers.flush(20);
+    host.receive();
+    check(host.objects.at(motion).values == Values{16.f, 0.f}, "last sample survives a skipped send step");
+    guest.writers.set_local_send_divisor(motion, 1);
+    check(guest.writers.submit(motion, 1, 21, {21.f, 0.f}), "sample after restoring interval");
+    guest.writers.flush(21);
+    host.receive();
+    check(host.objects.at(motion).values == Values{21.f, 0.f}, "rate can return to one");
+}
+
 void test_nested_and_retried_samples()
 {
     Node host(1), guest(2);
@@ -119,6 +151,7 @@ void test_nested_and_retried_samples()
 
 int main()
 {
+    test_writer_send_interval();
     test_nested_and_retried_samples();
     Node host(1), b(2), c(3), legacy(4, 9);
     host.link.link(b.link);

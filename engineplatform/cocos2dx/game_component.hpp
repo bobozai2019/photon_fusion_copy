@@ -45,20 +45,9 @@ class GameComponent final : public cocos2d::Component {
     ScriptGame& game() { return *game_; }
     std::function<void(const ScriptEvent&)> on_event;
     std::function<void()> on_frame;
-    void update(float) override {
-        game_->pump(Clock::now());
-        if (!game_->active()) return;
-        for (const auto& event : game_->take_events())
-            if (on_event)
-                on_event(event);
-        while (auto call=game_->next_typed()) {
-            auto event=*call; game_->pop_typed();
-            auto handler=methods_.find(event.method);
-            if (handler!=methods_.end() && handler->second) handler->second(event.sender,event.object,event.values);
-        }
-        if (on_frame)
-            on_frame();
-    }
+    void update(float) override;
+    void onExit() override;
+    void onRemove() override;
 
   private:
     template<class... Args,class Fn,size_t... I>
@@ -66,6 +55,7 @@ class GameComponent final : public cocos2d::Component {
         fn(sender,object,std::get<Args>(fields[I])...);
     }
     std::shared_ptr<ScriptGame> game_;
+    uint64_t attachment_ = 0;
     ProviderIdentity provider_{"direct"};
     std::shared_ptr<ReplicaNodes> nodes_=std::make_shared<ReplicaNodes>();
     std::map<MethodId,MethodHandler> methods_;

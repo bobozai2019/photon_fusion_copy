@@ -55,6 +55,15 @@ def verify(work, godot, addon, case, legacy, export):
         elif name == "key_one":
             scene = scene.replace("orb_config.tres", "proxy_config.tres")
         (work / f"{name}.tscn").write_text(scene, encoding="utf-8")
+    for dimension in ("2D", "3D"):
+        for space in ("local", "world"):
+            name = f"{space}_{dimension.lower()}"
+            (work / f"{name}.tscn").write_text(
+                f'[gd_scene format=3]\n[node name="Actor" type="Node{dimension}"]\n'
+                '[node name="Sync" type="NetcodeSharedReplicator" parent="."]\n'
+                'root_replication_mode = 1\nupdate_interval = 4\n'
+                + ('root_global_coordinates = true\nobject_interpolation_time = 0.5\n' if space == "world" else ""),
+                encoding="utf-8")
     mixed_config = (work / "orb_config.tres").read_text(encoding="utf-8").replace(
         'NodePath(":value")', 'NodePath(":value"), NodePath(":trail")')
     (work / "transaction_config.tres").write_text(mixed_config, encoding="utf-8")
@@ -130,7 +139,7 @@ def verify(work, godot, addon, case, legacy, export):
     if host.returncode or "NATIVE host PASS" not in trace or "SCRIPT ERROR" in trace:
         raise RuntimeError(f"host failed with exit {host.returncode}")
     verify_roster(work, command, port)
-    for scenario in ("reject", "cancel", "lifecycle", "shared", "authority_detach", "simulation"):
+    for scenario in ("reject", "cancel", "lifecycle", "shared", "authority_detach", "simulation", "invalid_integer", "coordinates_2d", "coordinates_3d", "cadence"):
         advanced_pair(work, advanced, scenario)
     if legacy:
         verify_incompatible(work, godot, command, legacy)
@@ -344,7 +353,7 @@ def main():
                         "examples/sync-lab/runtime/godot-4.6.1/Godot_v4.6.1-stable_win64_console.exe")
     parser.add_argument("--addon", type=Path, default=ROOT /
                         "install/win-x64-msvc-mt/Release/godot/addons/netcode")
-    parser.add_argument("--case", choices=("editor", "reject", "cancel", "lifecycle", "roster", "shared", "authority_detach", "simulation"))
+    parser.add_argument("--case", choices=("editor", "reject", "cancel", "lifecycle", "roster", "shared", "authority_detach", "simulation", "invalid_integer", "coordinates_2d", "coordinates_3d", "cadence"))
     parser.add_argument("--legacy-sdk", type=Path, help="Verify the new native handshake against an old SDK")
     parser.add_argument("--export", action="store_true", help="Verify exported native project using installed templates")
     args = parser.parse_args()

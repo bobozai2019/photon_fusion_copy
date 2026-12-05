@@ -4,7 +4,7 @@ extends VBoxContainer
 const Picker = preload("field_picker.gd")
 const PICKER_SCENE := preload("field_picker.tscn")
 const Fields = preload("../scene_fields.gd")
-const OPTIONS := ["properties", "client_writable", "smooth_properties", "angle_properties", "limits"]
+const OPTIONS := ["properties", "client_writable", "smooth_properties", "angle_properties", "limits", "property_sync_intervals"]
 var replica: Node
 @onready var rows: GridContainer = $Scroll/Rows
 
@@ -46,7 +46,9 @@ func _option(key: String) -> Variant:
     var config: NetcodeReplicationConfig = replica.replication_config
     if config and key != "client_writable":
         return config.get(key)
-    if key == "limits":
+    if key == "sync_interval_frames":
+        return 1
+    if key in ["limits", "property_sync_intervals"]:
         return {}
     var empty: Array[NodePath] = []
     return empty
@@ -64,7 +66,8 @@ func _apply(label: String, changes: Dictionary) -> void:
             undo.add_undo_property(replica, "replication_config", null)
     for key in changes:
         undo.add_do_property(target, key, changes[key])
-        undo.add_undo_property(target, key, _option(key).duplicate())
+        var previous = _option(key)
+        undo.add_undo_property(target, key, previous.duplicate() if previous is Array or previous is Dictionary else previous)
     undo.commit_action()
     _refresh.call_deferred()
 
@@ -101,8 +104,18 @@ func _remove(path: NodePath) -> void:
             changes[key] = _without(_option(key), path)
     _apply("移除同步属性", changes)
 
+func _interval_changed(value: float) -> void:
+    if is_instance_valid(replica) and _option("sync_interval_frames") != int(value):
+        _apply("修改属性采集间隔", {"sync_interval_frames": int(value)})
+
+func _field_interval_changed(value: float, path: NodePath) -> void:
+    var intervals: Dictionary = _without(_option("property_sync_intervals"), path)
+    if value > 0: intervals[path] = int(value)
+    _apply("修改单个属性的同步间隔", {"property_sync_intervals": intervals})
+
 func _refresh() -> void:
     if not is_inside_tree() or not is_instance_valid(replica): return
+    $Interval/Frames.set_value_no_signal(_option("sync_interval_frames"))
     for child in rows.get_children():
         if child.owner == self: continue
         rows.remove_child(child)
@@ -123,6 +136,15 @@ func _refresh() -> void:
         title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
         title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         rows.add_child(title)
+        var frames := SpinBox.new()
+        frames.max_value = 2147483647
+        frames.editable = valid
+        frames.tooltip_text = "0 使用上方默认间隔，1 每帧采集。"
+        var intervals: Dictionary = _option("property_sync_intervals")
+        for key in intervals:
+            if _key(key) == _key(path): frames.value = intervals[key]
+        frames.value_changed.connect(_field_interval_changed.bind(path))
+        rows.add_child(frames)
         var kind := Picker.kind_for(replica, path)
         if kind != "integer64" and Fields.ELEMENT.has(Fields.wire(kind)):
             var size := SpinBox.new()

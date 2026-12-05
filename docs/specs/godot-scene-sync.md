@@ -7,6 +7,10 @@
 1. 在运行场景添加 `NetcodeSpawner`，将双方使用的 `PackedScene` 按相同顺序放入 `spawnable_scenes`。同一房间可以有多个生成器，双方按相同顺序装入场景树。
 2. 在模板根节点下添加 `NetcodeSharedReplicator`。默认 `root_path=".."`，根复制为 None，权威模式为 Transaction。网络节点允许直接挂业务脚本，如 `extends NetcodeSharedReplicator`。
 3. 为 Sync 选择一个 `NetcodeReplicationConfig`。在底部 **Netcode 同步属性** 面板选择根或子节点属性，设置容量和插值并保存资源。多个模板可以引用同一个 `.tres`。启用 Auto 后会加入对应根节点的运动字段。
+   **资源默认采集间隔（物理帧）** 默认是 1。节点的 `sample_interval` 为 0 时继承资源默认值，为正数时只覆盖当前节点。每个属性行的 **间隔** 填 0 表示继承默认值，填正整数表示该字段自己的间隔。例如默认设为 4、位置填 1、血量填 6，则在 60 Hz 下，持权端约每 17 ms 采集位置、每 100 ms 采集血量，其余字段约每 67 ms 采集一次。资源用 `sample_interval` 保存默认值，旧属性名 `sync_interval_frames` 仍可读写，用 `property_sync_intervals` 按 NodePath 保存各行的覆盖值。
+   对象按网络编号错开采集。某个字段到期时，只采集该时刻的值，间隔内的中间值可能被跳过。生成和写权交接仍传完整基线，接收端应用、空间兴趣检查和输入预测各自独立运行。自动刚体运动的七个内置值使用默认间隔，刚体的自定义属性可以逐行设置。显式调用 `want_authority(true, N)` 设置的网络 tick 间隔也必须满足，实际投递时间还取决于网络。
+   节点的 `update_interval` 独立控制普通状态的发送间隔，单位为房间发送步，范围 1 至 65535，默认 1。持权客端按其本地节点设置向房主发送最新采样，房主按自己的对象设置向各观察者发送差量，同时遵守兴趣区域的频率与连接预算。实例上运行时修改只影响本端的发送。基线、写权交接、RPC 和销毁继续走各自的投递路径。
+   节点的 `object_interpolation_time` 是指数平滑时间常数，默认 0.15 秒。普通 Auto 根运动和启用插值的字段共用此值，新基线直接应用。普通 Node2D/3D 的 Auto 根可打开 `root_global_coordinates` 以同步世界位置和旋转，默认使用局部坐标；此项随模板布局确定。刚体 Auto 继续使用世界坐标和刚体适配器。
 4. 房主调用 `Netcode.create_room("127.0.0.1", 43231, options)`，客端调用 `Netcode.join_room("127.0.0.1", 43231)`。`OK` 表示已受理。使用 `room_joined`、`connection_failed(reason)` 和 `room_left` 维护连接状态。可以在 `room_joined` 中调用 `spawn()`。读取仿真时钟前查看 `Netcode.is_simulation_ready()`，游戏开局可用房间属性单独控制。
 
 ```gdscript
@@ -29,7 +33,7 @@ Shared 动态对象在第一次对外发布前采集已配置的字段。在同�
 
 房主可在 `NetcodeRoomOptions.custom_properties` 设置初值。`set_property` 与 `set_properties` 提交键值补丁，`remove_properties(keys)` 删除键，`set_properties_cas(patch, expected)` 仅在预期的现有属性全部匹配时提交整批修改。客端方法返回请求是否已发出，`properties_changed` 提供已提交的完整属性。房主调用 CAS 直接返回匹配及提交结果。每房最多 64 个键，每值编码最多 4 KiB，整个基线最多 32 KiB。
 
-`has_authority()` 报告本地写权，`is_write_ready()` 表示正式写权的基线已应用。房主和客端都用 `want_authority(true)` 请求 Transaction 写权。当前写端可在 `authority_requested(requester)` 的同步回调中返回 `bool`。有投票时，任一回调返回 `true` 即批准。玩法也可用 `answer_authority(requester, approved)` 显式应答，先提交的显式应答优先。请求方收到 `authority_response(approved)`，再等待写入基线。房主需要立即执行管理员收权时使用 `reclaim_authority()`。正数 `send_interval` 以 Core tick 为单位控制采样间隔。
+`has_authority()` 报告本地写权，`is_write_ready()` 在新基线的全部属性 setter 返回、对象绑定和写权身份仍有效后才为真。房主和客端都用 `want_authority(true)` 请求 Transaction 写权。当前写端可在 `authority_requested(requester)` 的同步回调中返回 `bool`。有投票时，任一回调返回 `true` 即批准。玩法也可用 `answer_authority(requester, approved)` 显式应答，先提交的显式应答优先。请求方收到 `authority_response(approved)`，再等待写入基线。房主需要立即执行管理员收权时使用 `reclaim_authority()`。正数 `sample_interval_ticks` 以 Core tick 为单位控制采样间隔。
 
 对只同步根节点普通字段的 `NetcodeSharedReplicator`，可在 `NetcodeReplicationConfig` 开启 `apply_proxy_changes_only`。绑定时读取此设置，`is_proxy_changes_only_enabled()` 返回实例实际绑定的模式。代理收到新状态时只写入变更字段。代理上的本地改值保留到该字段的网络值变化或重新应用完整基线。代理首次挂载、AOI 重绑和写权代次切换仍应用完整基线。此选项默认为关闭。在包含自动运动、插值、子节点路径、对象引用、普通 Array 或 Dictionary 的配置中，采用逐步采样和本地纠偏。
 
@@ -39,11 +43,11 @@ Shared 动态对象在第一次对外发布前采集已配置的字段。在同�
 
 处理函数可用 `Netcode.get_rpc_sender()` 读取最初发起的玩家 ID，或用 `Netcode.get_rpc_info()` 同时读取 `sender`、`target` 和 `target_node`。房间广播的 `target_node` 为 `null`。回调以外，发送者是 0，上下文是 `null`。单独的 RPC 参数可以传入已绑定的复制根。接收端按网络身份查找自己的节点，节点销毁或超出兴趣范围时收到 `null`。
 
-在 Sync 的 `user_keys` 中声明对象兴趣键，客端通过 `Netcode.add_user_key(key)` 或 `remove_user_key(key)` 调整本端订阅。客端生成模板前须订阅至少一个匹配键。房主保有完整场景，调用本地用户键方法会返回 `false`。退出视野发 `interest_exit(node)`，`interest_destroy_on_exit=true` 会释放实例，否则暂停绑定并保留节点。重入应用最新基线，保留的节点继续使用原实例。全局销毁会释放保留实例。
+在 Sync 的 Interest 分组选择 Global、Area 或 User。旧场景根据原有 `spatial_interest` 和 `user_keys` 加载模式。User 模式在 `user_keys` 中声明一个或多个对象兴趣键，客端通过 `Netcode.add_user_key(key)` 或 `remove_user_key(key)` 调整本端订阅。客端生成模板前须订阅至少一个匹配键。房主保有完整场景，调用本地用户键方法会返回 `false`。退出视野发 `interest_exit(node)`，`interest_destroy_on_exit=true` 会释放实例，否则暂停绑定并保留节点。重入应用最新基线，保留的节点继续使用原实例。全局销毁会释放保留实例。
 
 ## 空间兴趣与输入预测
 
-给移动观察者添加 `NetcodeInterestArea`，设置 `target_path` 与格子半径。被观察对象的 Sync 启用 `spatial_interest`。本版使用 16 个 Godot 单位的格子和 0 或 1 格半径。2D 与 3D 分别订阅各自的网格。空间模板和用户键模板分别选择一种分发方式。客端生成空间对象时需保持对出生格的订阅，直到写权确认。出生格不可见时，暂存实例可能等到超时后回收。
+给移动观察者添加 `NetcodeInterestArea`，设置 `target_path` 与格子半径。被观察对象的 Sync 选择 Area 模式。本版使用 16 个 Godot 单位的格子和 0 或 1 格半径。2D 与 3D 分别订阅各自的网格。空间模板和用户键模板分别选择一种分发方式。客端生成空间对象时需保持对出生格的订阅，直到写权确认。出生格不可见时，暂存实例可能等到超时后回收。
 
 复制根可以通过 Sync 的 `spatial_position_property` 提供 3D 网格坐标。填写根节点的属性名，`Vector3` 使用世界 XYZ，`Vector2` 使用世界 XZ 且 Y 为 0。属性在模板登记时须提供格子坐标范围内的有限值。留空时使用 Node2D 或 Node3D 的变换。观察者仍使用对应维度的目标节点变换。已绑定的房主写者使用根字段的变化回写路径且每物理步都采样时，可从同一次同步采样取得坐标。代理、限频或非根字段布局继续独立读取空间坐标。
 
@@ -51,7 +55,9 @@ Shared 动态对象在第一次对外发布前采集已配置的字段。在同�
 
 客端合并所有区域的格子，每次最多订阅 64 个不同格子。超过上限时，`Netcode.interest_area_overflow(cells, limit)` 在本次超限开始时发出。此时保留上次订阅中仍被请求的格子，已移除区域的格子会退出。回到上限以内后会提交完整集合，暂时无法发送时会重试。
 
-`NetcodeInterestArea.send_divisor` 默认 1，可设置为 1 至 65535。该区域内仍有兴趣的对象按房间发送步限频。两个区域覆盖同一格时取最小除数，并遵守对象自身的发送除数。持权保留适用时使用对象的发送频率。旧房主使用原空间订阅频率。
+`NetcodeInterestArea.send_divisor` 默认 1，可设置为 1 至 65535。客端为订阅格子提交除数，房主将它用于该接收方的对象下行。两个区域覆盖同一格时取较小的区域除数，再与房主上对象的 `update_interval` 取较大值。持权保留适用时使用对象的发送频率。旧房主沿用原空间订阅频率。持权客端上行使用它本地对象的 `update_interval`。采集仍由 `sample_interval`、字段覆盖和可选的采集 tick 条件调度。[格子合并](../../engineplatform/godot/native_session.cpp) · [Core 下行除数](../../core/state/replication.cpp)
+
+例如，给同一个观察者放两个 `target_path` 相同的区域。中心区域用 `radius=0, send_divisor=1`，周围区域用 `radius=1, send_divisor=4`。在 30 ms 房间步长、对象 `update_interval=1` 时，中心格约每 30 ms 有一次下行机会，仅由周围区域覆盖的格子约每 120 ms 有一次机会。对象的 `update_interval=2` 时，两个间隔分别为约 60 ms 和 120 ms。退出订阅后暂停普通状态差量，重新进入时应用当前完整基线。[空间进出和基线用例](../../tests/godot_native/advanced.gd)
 
 Host 在生成 `NetcodeServerReplicator` 时可在预生成回调或正式绑定后调用 `set_input_authority(player_id)`。在 Sync 设置固定长度 `neutral_input` 与 `input_model_version`。获准的端可调用 `queue_input(delta, payload)`，大于零且不超过一秒的 `delta` 以 float32 秒数记录在指令内。初次预测、权威执行与重演在 `on_process_input(tick, delta, payload, is_new)` 收到同一个值。原 `queue_input(payload)` 继续使用房间步长。
 
@@ -76,7 +82,7 @@ yard 赛车的主场景引用旧 Spawner，车辆模板引用旧 Replicator。pu
 
 ## 安装 Godot 插件
 
-从框架仓库根目录运行 `python -B tools/package_godot_addon.py` 生成 Windows x64 兼容包，归档位于 `out/packages/godot-win-x64/current/`。追加 `--godot-native-only` 时发布到 `out/packages/godot-native-win-x64/current/netcode-godot-native-win-x64.zip`，适用于已改用原生节点的工程。sync-lab 随附的插件使用后一种构建，缺少 DLL 时默认从这个发布槽补装。[sync-lab 启动说明](../../../examples/sync-lab/README.md)
+从框架仓库根目录运行 `python -B tools/package_godot_addon.py` 生成 Windows x64 兼容包，归档位于 `out/packages/godot-win-x64/current/`。追加 `--godot-native-only` 时发布到 `out/packages/godot-native-win-x64/current/netcode-godot-native-win-x64.zip`，适用于已改用原生节点的工程。sync-lab 随附的插件为原生构建，缺少 DLL 时启动器默认从滚动发布槽补装。补装版本以包内 `build-id.txt` 为准。复跑指定版本时可用 `NETCODE_BENCH_SDK` 指向已核对标识的 ZIP。[SDK 版本核对](../sdk-validation.md#选择要验收的-sdk) · [sync-lab 启动说明](../../../examples/sync-lab/README.md)
 
 把所选 ZIP 内的 `addons/netcode` 放进目标工程，重开编辑器以加载 GDExtension。编辑器面板由扩展注册。在场景树中单选一个 `NetcodeReplicator`，底部会自动展开 **Netcode 同步属性**。每行显示一个字段，可以设置插值和适用的容量。已有字段的手动移除、编辑的撤销和重做均从此面板操作。已有工具脚本的原生类型是 `NetcodeForecastBody2D`、`NetcodeForecastBody3D`、`NetcodePhysicsIsland3D` 和 `NetcodeLayoutExporter`。
 
@@ -109,21 +115,27 @@ yard 赛车的主场景引用旧 Spawner，车辆模板引用旧 Replicator。pu
 
 ## 声明和调用 RPC
 
-给网络对象根节点挂玩法脚本。下面的 `room` 是本局的 `NetcodeRoom` 实例。
+### 原生节点
+
+在复制根脚本声明 `@rpc`，通过 `Netcode` 单例调用。例如客机可向开关的当前写者发起请求，由写者核对操作权限后改变状态。[原生接口与预算](rpc.md#godot-原生与兼容入口)
 
 ```gdscript
 @rpc("any_peer", "call_remote", "reliable")
 func request_switch(enabled: bool) -> void:
-    var requester := room.get_rpc_sender()
-    if $Sync.has_authority() and can_use_switch(requester):
+    var requester := Netcode.get_rpc_sender()
+    if $Sync.is_write_ready() and can_use_switch(requester):
         is_on = enabled
 
 func press_switch() -> void:
-    if $Sync.has_authority():
+    if $Sync.is_write_ready():
         is_on = true
     else:
-        room.rpc_to(room.TARGET_OWNER, request_switch, true)
+        Netcode.rpc_to(Netcode.TARGET_OWNER, request_switch, true)
 ```
+
+### 兼容脚本
+
+兼容场景中的 `room` 是 `scene_room.gd` 的 `NetcodeRoom` 实例。[兼容脚本入口](../../engineplatform/godot/scene_room.gd)
 
 | 使用方式 | 语义 |
 |---|---|
@@ -139,9 +151,11 @@ func press_switch() -> void:
 
 独立参数可以传网络节点，目标消失时接收 `null`。集合参数支持嵌套内置值，也支持具名方法的类型化 Array 和 Dictionary；禁止在集合消息中传入脚本、资源或任意对象。当前每条 RPC 的业务参数总预算为 220 字节，含可变字段长度前缀；多个可变参数平分剩余预算。返回 `true` 表示已在本地接受，业务需要确认时可回发 RPC。支持默认通道下的可靠与不可靠投递。
 
-旧 `NetcodeRoom` 的发送入口使用 `room.rpc*()`。需要结果对象和 `on_fail()` 的新场景可使用上述原生单例。Godot 原生的 `unreliable_ordered` 和非零通道在 `NetcodeRoom` 注册时会被拒绝。Godot 自带的 `method.rpc()` 和 `method.rpc_id()` 由场景树的原生 `MultiplayerAPI` 负责。[Fusion RPC 目标](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/rpcs/basics#rpctarget-enum) · [Fusion RPC 上下文与结果](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/csharp-bindings#rpc-context-and-results)
+`NetcodeRoom` 注册时会拒绝 `unreliable_ordered` 和非零通道。Godot 自带的 `method.rpc()` 和 `method.rpc_id()` 由场景树的 `MultiplayerAPI` 负责。[Fusion RPC 目标](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/rpcs/basics#rpctarget-enum) · [Fusion RPC 上下文与结果](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/csharp-bindings#rpc-context-and-results)
 
 ## 运行顺序
+
+以下步骤适用于 `NetcodeRoom` 兼容脚本。原生场景使用单例开房，由房间处理器推进。[原生节点接入](#原生节点接入)
 
 1. 建立 `var room := preload("res://addons/netcode/scene_room.gd").new()`，在房间打开前登记房间级接收节点，再调用 `room.open(root, host, address, port, capacity)`。返回空字符串表示打开成功。动态 prefab 可放进可选的 `templates` 列表，供各端预登记。
 2. 各端每帧调用 `room.advance()`。房主按玩法时机 `room.game.start()`，并调用 `room.spawn(replicator)`。对于开房时已存在的场景节点，各端按相对根节点路径自动绑定，同脚本多实例各有独立的网络身份。动态实例由玩法生成，本地用 `bind_replica(replicator, id)` 接上已收到的对象。

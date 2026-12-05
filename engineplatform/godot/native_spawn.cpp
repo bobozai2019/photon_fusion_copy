@@ -138,7 +138,7 @@ bool NetcodeSession::build_catalog(String& layout, uint64_t& fingerprint)
             auto* shared = Object::cast_to<NetcodeSharedReplicator>(sync);
             auto* server = Object::cast_to<NetcodeServerReplicator>(sync);
             const auto mode = shared ? core_mode(shared->get_owner_mode()) : netcode::ClaimMode::MasterClient;
-            const auto keys = sync ? sync->get_user_keys() : PackedInt64Array();
+            const auto keys = sync ? sync->active_user_keys() : PackedInt64Array();
             const auto methods = sync ? sync->get_rpc_methods() : PackedStringArray();
             const bool destroy_on_exit = sync && sync->get_interest_destroy_on_exit();
             const bool spatial = sync && sync->get_spatial_interest();
@@ -148,11 +148,13 @@ bool NetcodeSession::build_catalog(String& layout, uint64_t& fingerprint)
             const bool prediction_supported = !server || (!server->adapter_uses_body() &&
                 input_version >= 1 && input_version <= UINT16_MAX && !neutral.is_empty() && neutral.size() <= 96);
             const ObjectID actor_id(actor->get_instance_id());
+            const auto update_interval = uint16_t(sync ? sync->get_update_interval() : 1);
+            const bool missing_user_keys = sync && sync->get_interest_mode() == NetcodeReplicator::INTEREST_USER && keys.is_empty();
             const bool spatial_supported = !spatial || (keys.is_empty() && sync->spatial_cell());
             actor = lookup_node<Node>(actor_id);
             if (!actor) return false;
             memdelete(actor);
-            if (description.is_empty() || keys.size() > 64 || !spatial_supported || !prediction_supported) return false;
+            if (description.is_empty() || keys.size() > 64 || missing_user_keys || !spatial_supported || !prediction_supported) return false;
             const int schema = description["id"];
             const String text = description["text"];
             PackedInt32Array fields = description["writable"];
@@ -164,9 +166,10 @@ bool NetcodeSession::build_catalog(String& layout, uint64_t& fingerprint)
                 auto [model, added] = prediction_.emplace(schema, std::make_pair(input_version, neutral));
                 if (!added && model->second != std::make_pair(input_version, neutral)) return false;
             }
-            catalog_.push_back({ id, scene, schema, mode, keys, spatial });
+            catalog_.push_back({ id, scene, schema, mode, keys, spatial, update_interval });
             manifest += vformat("%d|%s|%d|%d|%s|%s|%s|%s|%d|%s\n", i, scene->get_path(), schema, int(mode),
                                 keys, destroy_on_exit, spatial, methods, input_version, neutral);
+            if (update_interval != 1) manifest += vformat("update_interval=%d\n", update_interval);
             if (spatial && !spatial_position.is_empty())
                 manifest += vformat("spatial_position=%s\n", spatial_position);
         }
@@ -199,7 +202,7 @@ bool NetcodeSession::register_catalog(const Ref<NetcodeGame>& game)
     }
     for (size_t i = 0; i < catalog_.size(); ++i) {
         const auto& entry = catalog_[i];
-        if (!game->register_spawn_template(uint32_t(i + 1), entry.schema, entry.mode, entry.user_keys, entry.spatial)) return false;
+        if (!game->register_spawn_template(uint32_t(i + 1), entry.schema, entry.mode, entry.user_keys, entry.spatial, entry.update_interval)) return false;
     }
     return true;
 }
@@ -340,7 +343,7 @@ Node* NetcodeSession::spawn(NetcodeSpawner* spawner, const Ref<PackedScene>& sce
         discard();
         return nullptr;
     }
-    const Array sample = sync->sample_adapter(game);
+    const Array sample = sync->sample_adapter(game, parent);
     netcode::Values fields;
     if (!staged() || !game->prepare_spawn(entry.schema, sample, fields) ||
         (!host_ && staged_spawns_.size() + pending_.size() >= max_staged_spawns)) {

@@ -1,11 +1,14 @@
 # RPC · 方法、路由与投递
 
-Godot 可通过 `@rpc` 和本局 `NetcodeRoom` 调用对象方法或房间方法。[声明式 RPC 语法与路由](godot-scene-sync.md#声明和调用-rpc)
+## Godot 原生与兼容入口
 
+Godot 原生场景用 `@rpc` 配合 `Netcode.rpc()`、`Netcode.rpc_to()` 或 `Netcode.rpc_to_player()`。`Netcode.get_room()` 返回供读取房间状态的 `NetcodeRoomView`。原生调用返回 `NetcodeRpcResult`，走可靠 Control 通道，最多 32 个参数，方法名、参数和节点引用等序列化调用数据合计不超过 4096 字节。[原生绑定](../../engineplatform/godot/native_rpc.cpp) · [Control 投递](../../core/session/native_rpc.cpp) · [Godot 调用示例](godot-scene-sync.md#声明和调用-rpc)
+
+兼容场景的 `NetcodeRoom.rpc*()` 返回布尔值，业务参数预算为 220 字节，下面的通用命名方法使用另一套定长签名和路由契约。[兼容场景实现](../../engineplatform/godot/scene_room.gd)
 
 ## 命名方法与参数契约
 
-两端注册相同的方法名、稳定方法号、参数模板、方向、可靠性、作用域和写者限制。调用方传入方法名与参数，接收方核对签名、解码参数后调用引擎回调。模板号 0 表示零参数。注册时按参数模板最大容量检查，每次调用可用的参数编码预算为 252 字节。[会话实现](../../core/session/script_game.cpp)
+通用 `ScriptGame` 两端注册相同的方法名、稳定方法号、参数模板、方向、可靠性、作用域和写者限制。调用方传入方法名与参数，接收方核对签名、解码参数后调用引擎回调。模板号 0 表示零参数。该入口的编码上限为 256 字节，扣除 4 字节签名后留给参数 252 字节。注册时按参数模板最大容量检查。[通用命名方法实现](../../core/session/script_game.cpp)
 
 在开局前注册方法。名称的 UTF-8 编码长度为 1–96 字节，方法号为 1–65535，名称和方法号各自唯一。房间作用域接受 `Server`、`Client` 和 `NetMulticast`。`StateWriter` 只适用于对象作用域的 `Server`、`Client` 或 `Remote`。该选项还决定投递方向：客人发往房主的对象调用校验当前写者，房主发往客人的调用按当前写者选接收方。接收网络调用时还会核对授权代次。房主本地执行 `Server`，以及客人本地执行 `Client`，遵循下表的本地执行规则。[注册约束与路由](../../core/session/rpc.cpp) · [签名规则](../../core/session/script_game.cpp)
 

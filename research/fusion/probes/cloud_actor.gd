@@ -5,10 +5,14 @@ var reads := 0
 var sets := 0
 var watch_score := false
 var observed_scores: Array[float] = []
+var capture_score_reads := false
+var captured_scores: Array[float] = []
 var last_score := 0.0
 @export var score := 0.0:
     get:
         reads += 1
+        if capture_score_reads:
+            captured_scores.append(score)
         return score
     set(value):
         score = value

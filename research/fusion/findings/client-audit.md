@@ -40,6 +40,34 @@ Core 的 210 个函数起点中，111 个属于 `Client`，管帧循环、对象
 | 用户兴趣键与销毁 | 对象使用键 42 和离开兴趣即销毁。B 订阅前看不到，订阅后读到 3，取消后本地节点消失。A 在此期间改为 7，B 重订阅得到新实例及值 7。普通对象由 A 主动 despawn 也在 B 消失。 | 退出视野允许同一世界对象再次出现。全局销毁和客人不可见需要不同的状态处理。[房间探针](../probes/cloud_web.py) |
 | Transaction 写权 | A 的 GDScript 接受一个 `requester_id` 并返回布尔值。两个独立新对象分别测试拒绝与批准。拒绝后 B 保持代理，批准后 A、B 均读到新 owner 2。批准对象的 B 曾在同一个本地帧先收到 false 再收到 true。原生路径经 `0x1eac70` 取已连接 Callable，应答上没有业务请求序号。 | 以两端 owner ID 及 `has_authority` 判断交接。随包 C# 的 `Action<int,bool>` 有两个参数且无返回值，与这个原生请求及成功的 GDScript 回调签名有差异。托管 Player 的实际回调结果尚无运行证据。[原生信号签名](godot-types.tsv) · [C# 声明](../../../../references/photon/photon-fusion-godot-starter-kit-racing_3.0.0/addons/fusion/cs/Replication/FusionSharedReplicator.cs) |
 
+### 不同物理步的采集与发送限频
+
+2026-11-29，原版 Preview 555 Web 模板及插件校验指纹后，在 Windows Chrome 双端使用 sync-lab 的本地 App ID 加入 Photon Cloud Asia 的新 Shared 房。A 和 B 分别为玩家 1 和 2。A 是 `score` 对象的权威，B 为代理。普通浮点字段以 60 Hz 物理步写入连续序号，窗口含尾部一个物理步用于读完终值。getter 与 setter 均在实际属性访问点记值。[探针与运行方式](../probes/README.md#原版-web--属性采集与发送限频)
+
+| `update_interval` | 物理步 | 墙钟毫秒 | 写入 | A getter | B setter | A 已读、B 未应用 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 181 | 3,056.555 | 180 | 180 | 24 | 156 |
+| 4 | 181 | 3,080.635 | 180 | 180 | 21 | 159 |
+| 16 | 181 | 3,053.900 | 180 | 180 | 7 | 173 |
+| 1 | 181 | 3,054.695 | 180 | 180 | 25 | 155 |
+
+四轮 A 都逐个读到 1–180，B 最终均应用 180，探针退出 0。间隔 16 的 B 序号依次为 `4、36、68、100、132、164、180`，其中终值在写入结束后继续保留。间隔增加后 getter 次数维持 180，B 可见状态减少。Preview 555 随包 Linux 编辑器的同名 setter 调用 Core `SetLocalSendRate`，写入由 `WriteObjectRoot` 在差量扫描前读取的发送分频值。这确认了该构建在客户端侧独立调度采集和对象出包。Godot 在线手册将 `update_interval` 描述为服务端发送间隔。该描述应随对应构建另行核验。双端采样没有记录每个字段上行或下行的包序号，因而不能为每个缺失序号单独归因，也不能估算 Photon Cloud 内部成本。[原版绑定与发送分支](property-binding.md#原版调用与指令证据) · [Godot 在线手册](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/replication/syncing-properties#key-properties) · [Core 本地与房间发送率](https://doc.photonengine.com/fusion-core/v3/manual/ownership#send-rate-control)
+
+同日独立运行 sync-lab Windows 原生 128 对象验收。插件 DLL 的 SHA-256 与 Racing 的 Preview 555 原版一致。25 秒窗口中，双方首次连接均返回 1040，自动重试后 A 已入房，B 的加入返回 `Game does not exist`。65 秒窗口复跑通过，双端退出 0，字段检查分别为 A 1/1、B 127/127，B 的可见对象依次为 128、76、76、128。此验收覆盖字段流转和 AOI，不测单字段 getter 与 setter 的逐步序号。[Windows 命令](../../../AGENTS.md#验证原版-fusion-godot) · [构建指纹](../builds/racing-3.0.0.md)
+
+### 权威端实际出站的对象状态
+
+仍使用原版 Preview 555 Web 和 Photon Cloud Asia Shared 房。在 A 每个物理步变更一个对象的普通浮点属性和等长字符串，把序号编码进字符串。通过 Chrome DevTools 的 `Network.webSocketFrameSent` 读取 A 发出的二进制帧，按字符串堆中的字节位置和字节值匹配标记，只取每个序号第一次出站的时间。B 校验同一个终值和字符串。相邻序号的统计排除写入结束后保留的终值，确认包、心跳与同标记重发均不计入新状态。[复现命令](../probes/README.md#原版-web--属性采集与发送限频)
+
+| `update_interval` | A getter | A 出站的不同状态，含终值 | 相邻新状态经过的物理步 | 相邻新状态的平均出站间隔 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 240 | 121 | 2（119 对） | 33.430 ms |
+| 4 | 240 | 31 | 8（29 对） | 134.559 ms |
+| 16 | 240 | 8 | 32（6 对） | 533.449 ms |
+| 1，复测 | 240 | 121 | 2（119 对） | 33.153 ms |
+
+四轮均在 A 的实际出站帧观察到终值，在 B 校验通过，探针退出 0。对象状态的出站序号间隔随设置扩大为 4 倍、16 倍，调回 1 后恢复。Chrome 有批量交出事件的情况，间隔 1 的中位数分别为 0.959、1.153 ms。平均值由活动窗口的首尾出站时间除以间隔数得到。观测单位为对象状态首次出站，WebSocket 的其他流量和 Cloud 下行各有独立节拍。[对象本地分频的原版调用链](property-binding.md#原版调用与指令证据)
+
 ## 权威、物理、场景和成员寿命
 
 **预测与纠偏已经在游戏进程间跑通。** 采用同一 555 插件的 Host 模式，普通玩家 A 担任 Host，B 获得输入权威。B 按物理步提交 60 个带不同序号的输入。A 执行 60 次、60 个不同序号、重复 0 次。一轮 B 执行了 476 次，其中 416 次重复处理已有序号，触发 26 次预测重置，最终队列为零。另外两轮的“总回调、重复、重置”分别为 544 / 484 / 28 和 434 / 374 / 24。三轮 Host 均只消费这 60 条独特输入。输入序号、权威端的已消费位置和预测端重置后再处理待确认输入，可从原生队列一直对照到脚本回调。重演次数随时序变化，不能拿来推算网络包数。[Host 探针](../probes/cloud_web.py) · [输入队列、去重和重演循环](native-runtime.md)

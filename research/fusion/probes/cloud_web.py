@@ -1,6 +1,8 @@
 """Exercise the shipped Preview 555 Web client in a randomly named test room."""
 
 import argparse
+from base64 import b64decode
+from collections import Counter
 from contextlib import ExitStack
 from functools import partial
 from hashlib import sha256
@@ -8,7 +10,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+from statistics import mean, median
 import sys
 from threading import Thread
 import time
@@ -372,8 +376,120 @@ def spawn_order(a, b):
         a.until("members", "members", lambda names: "attached" not in names)
 
 
+def sampling(a, b):
+    ticks = 180
+    for trial, interval in enumerate((1, 4, 16, 1), start=1):
+        base = 200 * trial
+        a.command("state", score=base, label="", marks=[])
+        a.until("inspect", "state", lambda state: state[1] == base and state[4])
+        b.until("inspect", "state", lambda state: state[1] == base and not state[4])
+        start = len(a.events)
+        a.command("sample_interval", ticks=interval)
+        a.wait("sample_interval", start, accept=lambda actual: actual == interval)
+
+        b.command("watch_score", yes=True)
+        start = len(a.events)
+        a.command("sample_changes", base=base, ticks=ticks)
+        frames, usec, captured = a.wait("source_trace", start, timeout=15)["value"]
+        b.until("inspect", "state", lambda state: state[1] == base + ticks, timeout=12)
+        b.command("watch_score", yes=False)
+        observed = next(event["value"] for event in b.command("score_window") if event["event"] == "scores")
+
+        source_ids = [round(value) - base for value in captured]
+        guest_ids = [round(value) - base for value in observed]
+        missing = sorted(set(source_ids) - set(guest_ids))
+        report = dict(interval=interval, physics_hz=60, writes=ticks, physics_frames=frames,
+                      elapsed_ms=usec / 1000, getter_calls=len(captured), guest_setter_calls=len(observed),
+                      source_ids=source_ids, guest_ids=guest_ids, missing_ids=missing)
+        print("FUSION_SAMPLING " + json.dumps(report), flush=True)
+        if source_ids != list(range(1, ticks + 1)):
+            raise ValueError("Source getter did not capture each written state once")
+        if not guest_ids or guest_ids[-1] != ticks or not set(guest_ids) <= set(source_ids) or not missing:
+            raise ValueError("Guest did not apply a strict subset of captured states ending in the final state")
+
+
+def wire_tag(trial, sequence):
+    # Keep in sync with cloud_room.gd. Equal-length tags retain their heap slot.
+    letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~!"
+    size = len(letters)
+    return bytes(letters[(sequence * (1 + index % 11) + sequence // size * (index + 2) + index * 3 + trial * 7) % size]
+                 for index in range(36))
+
+
+def outbound_scheduling(a, b):
+    session = a.context.new_cdp_session(a.page)
+    frames = []
+
+    def remember(frame):
+        response = frame["response"]
+        if response["opcode"] == 2:
+            frames.append((frame["timestamp"], b64decode(response["payloadData"])))
+
+    session.on("Network.webSocketFrameSent", remember)
+    session.send("Network.enable")
+    ticks = 240
+    mean_intervals = []
+    source_steps = []
+    try:
+        for trial, interval in enumerate((1, 4, 16, 1), start=1):
+            base = trial * 1000
+            tags = {seq: wire_tag(trial, seq) for seq in range(1, ticks + 1)}
+            # The 555 string heap records ZigZag byte position followed by a little-endian byte value.
+            # Match ordered runs with exact positions. A few bytes can be omitted when already acknowledged.
+            signatures = {}
+            for seq, tag in tags.items():
+                for start in (0, 12, 24):
+                    signature = b"".join(bytes((2 * (index + 1), tag[index], 0))
+                                         for index in range(start, start + 12))
+                    if signature in signatures:
+                        raise ValueError("Overlapping test signatures")
+                    signatures[signature] = seq
+
+            a.command("state", score=base, label=wire_tag(trial, 0).decode(), marks=[])
+            b.until("inspect", "state", lambda state: state[1] == base and not state[4])
+            start = len(a.events)
+            a.command("sample_interval", ticks=interval)
+            a.wait("sample_interval", start, accept=lambda actual: actual == interval)
+            a.page.wait_for_timeout(200)
+            frames.clear()
+            start = len(a.events)
+            a.command("sample_changes", base=base, ticks=ticks, wire_trial=trial)
+            _, usec, captured = a.wait("source_trace", start, timeout=15)["value"]
+            b.until("inspect", "state", lambda state: state[1] == base + ticks and state[2] == tags[ticks].decode(),
+                    timeout=12)
+
+            first_send = {}
+            for at, payload in frames:
+                matches = {seq for signature, seq in signatures.items() if signature in payload}
+                if len(matches) > 1:
+                    raise ValueError("A frame matched multiple source states")
+                for seq in matches:
+                    first_send.setdefault(seq, at)
+            active = [(seq, at) for seq, at in first_send.items() if seq < ticks]
+            if [round(value) - base for value in captured] != list(range(1, ticks + 1)):
+                raise ValueError("Source getter sequence mismatch")
+            if len(active) < 3 or ticks not in first_send or list(first_send) != sorted(first_send):
+                raise ValueError("Expected chronological outbound tags and the final state")
+            gaps = [1000 * (later[1] - earlier[1]) for earlier, later in zip(active, active[1:])]
+            seq_gaps = Counter(later[0] - earlier[0] for earlier, later in zip(active, active[1:]))
+            mean_intervals.append(mean(gaps))
+            source_steps.append(seq_gaps.most_common(1)[0][0])
+            print("FUSION_OUTBOUND " + json.dumps(dict(interval=interval, getter_calls=len(captured),
+                  elapsed_ms=usec / 1000, tagged_states=len(first_send), mean_gap_ms=round(mean_intervals[-1], 3),
+                  median_gap_ms=round(median(gaps), 3), binary_frames=len(frames),
+                  sequence_gaps=seq_gaps, sequence_ids=list(first_send))), flush=True)
+        base_steps = source_steps[0]
+        if source_steps != [base_steps, 4 * base_steps, 16 * base_steps, base_steps]:
+            raise ValueError("The dominant source-step gaps did not follow the configured divisors")
+        if not max(mean_intervals[0], mean_intervals[3]) < mean_intervals[1] < mean_intervals[2]:
+            raise ValueError("The source send intervals did not grow and return to baseline")
+    finally:
+        session.detach()
+
+
 def run(folder, args, app):
-    export_web(folder, args.addon, args.mode)
+    mode = "shared" if args.mode in ("sampling", "outbound") else args.mode
+    export_web(folder, args.addon, mode)
     with ExitStack() as stack:
         server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(folder))))
         Thread(target=server.serve_forever, daemon=True).start()
@@ -382,15 +498,16 @@ def run(folder, args, app):
         browser = stack.enter_context(playwright.chromium.launch(executable_path=str(args.browser), headless=True,
             args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-background-timer-throttling",
                   "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"]))
-        config = {"app": app, "region": args.region, "room": "nc-" + uuid.uuid4().hex[:12], "mode": args.mode}
+        config = {"app": app, "region": args.region, "room": "nc-" + uuid.uuid4().hex[:12], "mode": mode}
         addr = f"http://127.0.0.1:{server.server_port}/index.html"
         a = Peer(browser, addr, {**config, "role": "A"})
-        if args.mode == "shared":
+        if mode == "shared":
             for kind in ("tracked", "control"):
                 a.command("spawn", kind=kind)
             a.command("state", score=0.75, label="baseline", marks=[1])
         b = Peer(browser, addr, {**config, "role": "B"})
-        tests = {"shared": [shared, child_binding, interests, ownership],
+        tests = {"shared": [shared, child_binding, interests, ownership], "sampling": [sampling],
+                 "outbound": [outbound_scheduling],
                  "host": [prediction], "session": [rigidbody, maps], "spawn": [spawn_order]}[args.mode]
         failures = 0
         for test in tests:
@@ -400,7 +517,7 @@ def run(folder, args, app):
             except (ValueError, RuntimeError, TimeoutError) as error:
                 failures += 1
                 print("INCOMPLETE", test.__name__, error, flush=True)
-        if args.mode == "shared":
+        if mode == "shared":
             a.command("despawn", kind="tracked")
             b.until("members", "members", lambda names: "tracked" not in names)
             print("PASS remote despawn", flush=True)
@@ -425,11 +542,20 @@ def main():
     parser.add_argument("--addon", type=Path, default=REPO.parent / "references/photon/photon-fusion-godot-starter-kit-racing_3.0.0/addons/fusion")
     parser.add_argument("--browser", type=Path, default=Path("C:/Program Files/Google/Chrome/Application/chrome.exe"))
     parser.add_argument("--region", default="asia")
-    parser.add_argument("--mode", choices=["shared", "host", "session", "spawn"], default="shared")
+    parser.add_argument("--mode", choices=["shared", "sampling", "outbound", "host", "session", "spawn"], default="shared")
+    parser.add_argument("--sync-lab-config", type=Path, help="Read the test App ID from a local sync-lab override.cfg")
     args = parser.parse_args()
     app = os.environ.get("FUSION_PROBE_APP_ID", "").strip()
+    if not app and args.sync_lab_config:
+        try:
+            settings = args.sync_lab_config.read_text(encoding="utf-8-sig")
+        except OSError as error:
+            parser.error(f"Cannot read sync-lab override.cfg: {error}")
+        match = re.search(r'^\s*connection/app_id\s*=\s*"([^"]+)"', settings, re.M)
+        if match:
+            app = match.group(1).strip()
     if not app:
-        parser.error("Set FUSION_PROBE_APP_ID in the process environment")
+        parser.error("Set FUSION_PROBE_APP_ID or pass a configured --sync-lab-config")
     if not budget(ROOT, 100 * 1024 ** 2)["allowed"]:
         return 1
     work = create_job(ROOT, f"tmp/fusion-web-{args.mode}", "temp")

@@ -77,6 +77,7 @@ void ObjectAuthority::reset(RoomId room, RoundId round, PlayerId local, Peer coo
 {
     master_=master;
     grants_.clear();
+    send_divisors_.clear();
     writable_words_.clear();
     accepted_words_.clear();
     receive_buffers_ = {};
@@ -142,8 +143,15 @@ void ObjectAuthority::forget(ObjectId object)
     unobserve(object);
 }
 
+void ObjectAuthority::set_local_send_divisor(ObjectId object, std::uint16_t divisor)
+{
+    if (divisor > 1) send_divisors_[object] = divisor;
+    else send_divisors_.erase(object);
+}
+
 void ObjectAuthority::unobserve(ObjectId object)
 {
+    send_divisors_.erase(object);
     if (auto it = pending_.find(object); it != pending_.end()) {
         finish_claim(it->second.claim, ClaimStatus::Unavailable);
         pending_.erase(it);
@@ -678,6 +686,8 @@ void ObjectAuthority::flush(Tick now, AuthorityState* replicas, Tick retry_ticks
     for (auto& [id, g] : grants_) {
         if (g.writer != local_ || g.confirmed == g.sample.sequence || !lookup_(id)) continue;
         if (retry_ticks && g.offered_sequence == g.sample.sequence && now - g.offered_at < retry_ticks) continue;
+        const auto rate = send_divisors_.find(id);
+        if (rate != send_divisors_.end() && !update_period_elapsed(id, now, g.offered_at, rate->second)) continue;
         record.clear();
         const auto type = encode_state(record, delta, g);
         const auto length = record.bytes().size();
@@ -688,12 +698,12 @@ void ObjectAuthority::flush(Tick now, AuthorityState* replicas, Tick retry_ticks
             const auto flags = type == GameMessage::AuthorityStateWords ? batch_word_flag : 0;
             packet.u16(static_cast<std::uint16_t>(length | flags));
             packet.append(record.bytes());
-            if (retry_ticks) offered[offers++] = &g;
+            offered[offers++] = &g;
         } else {
             flush_batch();
             write_game_header(packet, type, room_, round_);
             packet.append(record.bytes());
-            if (retry_ticks) offered[offers++] = &g;
+            offered[offers++] = &g;
             flush_batch();
         }
     }

@@ -56,6 +56,7 @@
 | 路径 | 已核对的实际调用或指令 |
 | --- | --- |
 | Godot 绑定 | `0x12b568 → 0x1a6cd0`，再从 `0x1a6cdc` 调用 `0x19db30`。普通字段在 `0x19dd6a` 调用 Godot 的 getter 包装，`0x19dd93` 计算 `base + 4 × wordOffset` |
+| `update_interval` 和对象分频 | `set_update_interval` 的 `0x1a34a0` 将值限制到 1–16。对象已绑定时，`0x1a34f5 → .plt.sec 0xd4b80 → 0x6d8518` 跳到 `SetLocalSendRate`。后者在 `0x459751` 写根对象 `+0x224`。`PacketQueueState` 在 `0x463410` 推进本地状态发送计数 `Client + 0x7c`，`WriteObjectRoot` 的 `0x462c3b–0x462c68` 读取分频值并对该计数取余，余数非零直接从 `0x462f30` 起返回，早于 `0x462dac` 的差量扫描。`SetRoomSendRate` 另有独立跳转槽 `0x6d87e0` |
 | 发送与分类 | `UpdateFrameEnd` 的 `0x464193` 调用 `PacketQueue`。后者在 `0x463f48 / 0x463f50 / 0x463f59` 分别调用可靠 RPC、不可靠 RPC 和状态的排队函数。`PacketQueueState` 在 `0x4635c7` 调用 `WriteObjectRoot` |
 | Shadow 与差量 | `WriteObjectRoot` 在 `0x462dac` 调用 `CheckForMutatedState`。`0x45a860–0x45a885` 从两组等步长 32 位数组读取并比较，不同时回填旧值数组并更新第三组数组的变化 tick。随后 `0x462dbf` 调用 `WriteDirtyWords`，后者在 `0x45a950` 比较逐 word 变更版本和传入阈值。`0x462db1` 读取的对象确认字段也由 `PacketDelivered` 在 `0x4593ec` 更新 |
 | Notify 与传输 | 状态在 `0x463a9a` 进入 `Notify::Connection::Queue`。`Send` 在 `0x4899d6` 调用 `SendChannel`，后者在 `0x48991b` 调用 `SendFragment`。分片经平台虚函数交付，Photon 平台的 `Send` 在 `0x455f70` 调用 `PhotonMatchmaking::RealtimeClient::SendEvent` |
@@ -74,4 +75,4 @@ llvm-objdump -d --start-address=0x45a830 --stop-address=0x45a8a0 $so
 
 ## 下一条可区分的观测
 
-在物理频率固定时改变发送设置，再分别观察 getter、远端应用和传输计数，可研究采集与打包调度的关系。既有测量的物理频率、对照组和采样窗口均可复跑。[在线探针](../probes/cloud_web.py)
+固定物理频率的原版双端实验已复跑。间隔 `1、4、16、1` 的 A getter 均读取 180 个不同值，B setter 依次应用 24、21、7、25 个值。若要区分每个缺失序号发生在源端分频、云端转发或接收端应用的哪一环，需要在这些阶段分别关联序号。[在线探针](../probes/cloud_web.py) · [双端实测](client-audit.md#不同物理步的采集与发送限频)

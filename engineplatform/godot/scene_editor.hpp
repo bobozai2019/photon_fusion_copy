@@ -51,6 +51,8 @@ private:
     void toggle(bool enabled, const godot::NodePath& path);
     void mode(int interpolation, const godot::NodePath& path);
     void capacity(double value, const godot::NodePath& path);
+    void interval_changed(double value);
+    void field_interval_changed(double value, const godot::NodePath& path);
     void remove(const godot::NodePath& path);
     void refresh();
     godot::Variant option(const godot::StringName& key) const;

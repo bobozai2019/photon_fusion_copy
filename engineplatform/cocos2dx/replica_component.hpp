@@ -2,6 +2,8 @@
 #include "forecast_body.hpp"
 #include "forecast_body_3d.hpp"
 #include "game_component.hpp"
+#include "base/CCRefPtr.h"
+#include "base/CCScheduler.h"
 #include <cmath>
 
 namespace netcode::cocos {
@@ -69,6 +71,17 @@ class ReplicaComponent final : public cocos2d::Component {
         Component::onRemove();
     }
     void update(float) override {
+        auto* owner = getOwner();
+        if (!owner || !isEnabled()) return;
+        owner->getScheduler()->performFunctionInCocosThread(
+            [self = cocos2d::RefPtr<ReplicaComponent>(this), attachment = attachment_] {
+                if (self->attachment_ == attachment && self->getOwner() && self->isEnabled())
+                    self->sync(attachment);
+            });
+    }
+
+  private:
+    void sync(uint64_t attachment) {
         auto game = session_.lock();
         if (!game || !game->active())
             return;
@@ -80,28 +93,39 @@ class ReplicaComponent final : public cocos2d::Component {
             use_body_2d();
 #endif
         Values sample, applied;
-        if (capture_)
-            sample = capture_();
-        else
-            for (const auto &item : fields_)
-                sample.push_back(item.first());
-        int mode = game->sync_replica(id_, sample, applied, bool(capture_));
+        const auto capture = capture_;
+        const auto field_count = fields_.size();
+        if (capture) sample = capture();
+        else {
+            for (size_t i = 0; i < field_count; ++i) {
+                const auto read = fields_[i].first;
+                sample.push_back(read());
+                if (attachment_ != attachment || !isEnabled()) return;
+            }
+        }
+        if (attachment_ != attachment || !isEnabled() || !game->active()) return;
+        int mode = game->sync_replica(id_, sample, applied, bool(capture));
         if (!mode)
             return;
-        if (apply_) {
+        if (auto apply = apply_) {
             auto &g = game->session();
             auto *obj = g.object(id_);
+            if (!obj) return;
             float age = float(g.clock().seconds() - g.clock().object_time(obj->sample_tick));
-            apply_(sample, applied, age, mode == 2);
+            apply(sample, applied, age, mode == 2);
         } else {
-            for (size_t i = 0; i < fields_.size(); ++i)
-                fields_[i].second(applied[i]);
+            if (applied.size() != field_count) return;
+            for (size_t i = 0; i < field_count; ++i) {
+                const auto write = fields_[i].second;
+                write(applied[i]);
+                if (attachment_ != attachment || !isEnabled()) return;
+            }
         }
-        initialized_ = true;
+        if (attachment_ == attachment && isEnabled()) initialized_ = true;
     }
 
-  private:
     void reset() {
+        ++attachment_;
         if (auto nodes = nodes_.lock()) {
             auto it = nodes->find(id_);
             if (it != nodes->end() && it->second == getOwner()) {
@@ -143,6 +167,7 @@ class ReplicaComponent final : public cocos2d::Component {
     }
     std::weak_ptr<ScriptGame> session_;
     ObjectId id_ = 0;
+    uint64_t attachment_ = 0;
     bool initialized_ = false;
     std::vector<std::pair<std::function<Value()>, std::function<void(const Value &)>>> fields_;
     std::function<Values()> capture_;

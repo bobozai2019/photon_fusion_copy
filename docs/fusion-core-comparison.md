@@ -1,10 +1,74 @@
 # 自研 Netcode 与 Photon Fusion Core v3 架构对比
 
-从房间、输入和对象状态一路查到 Godot、Unity、Cocos2d-x 接入及掉线恢复，见[玩家联机同步全流程与技术选型对比](fusion-session-comparison.md)。开头记录指定提交的逐 word 实现和迁移前抓包。现行的下行快照、持权上行及其 ACK 合批条件见[运行时架构](architecture.md#一次状态更新怎样收发)。第 1 至 9 节对照早期 Direct 车场，第 10 节记录后续改造与验收。现行产品只支持同引擎房间。[联机范围与验收](specs/game-session.md#同引擎客户端同步)
+本页前半部分对照现行采集、发送、空间兴趣和逐 word 机制，历史部分保留指定提交的构包尺寸、迁移前 sync-lab 抓包和早期 Direct 车场。完整的房间、输入、三引擎接入及恢复流程见[联机全流程对比](fusion-session-comparison.md)。当前上下行和 ACK 合批见[运行时架构](architecture.md#一次状态更新怎样收发)。[联机范围与验收](specs/game-session.md#同引擎客户端同步)
 
 当前通用会话可以按对象授权客户端写状态，或由房主结算、客人预测；两种模式均通过本地独立进程验证。对照 Fusion 3 的 13 项能力、各自使用的样例和实测等级见[本轮验收记录](../task/fusion-client-parity/验收/记录.md)。
 
+## 采集频率与发送频率
+
+一条普通状态复制链路依次经过**本地模拟、引擎属性采集、Core 更新当前状态、按接收方生成差量、客机应用与插值**。模拟频率由玩法决定。采集频率决定引擎 getter 和编码前取值成本。发送频率决定 Core 何时尝试为接收方生成差量，AOI、已确认版本和传输预算继续决定实际交付。连续状态在两次发送之间可用较新的采样覆盖旧值。拾取、升级确认等离散操作应沿用可靠请求和结果流程。[现行状态收发](architecture.md#一次状态更新怎样收发) · [Godot 属性与 RPC](specs/godot-scene-sync.md)
+
+| 环节 | Fusion Godot Shared Preview 555 | Netcode Godot 当前实现 |
+| --- | --- | --- |
+| 权威端采集 | 已测普通属性在物理进程模式下每物理步读取一次 | Godot 提供物理帧号并执行 getter，Core 计算到期字段。`sample_interval` 可配在节点或资源上，`property_sync_intervals` 可逐字段覆盖，对象按网络编号错开采集。`want_authority(true, N)` 额外按房间 tick 限制本地采集 |
+| 对象出站限频 | `FusionReplicator.update_interval` 调用 Core `SetLocalSendRate`。对象在相应本地发送 tick 才进入差量扫描，普通 getter 的频率保持不变 | `NetcodeReplicator.update_interval` 按房间发送步分频。持权客机用本地节点的设置控制上行，房主用自己的对象设置和接收方订阅控制下行 |
+| 状态分发 | 权威方提交给 Photon Cloud，由云房间按接收方兴趣键分发 | 客端持权状态交给玩家房主校验。房主对每条连接执行兴趣筛选、确认基线、预算和差量编码 |
+
+Fusion Preview 555 的 `update_interval` 在四轮中依次为 `1、4、16、1`。权威端每轮读了 240 次，标记状态首次出站的平均间隔依次为 33.430、134.559、533.449、33.153 ms。原版 Linux 调用链确认本地发送分频发生在差量扫描之前。Netcode Godot `090b3f587fe5a5df/cbf5e42faf86fa66` 的 `cadence` 用例中，将间隔从 1 改为 8 后，房主收到的不同状态从 34 降到 5，客机从 33 降到 5，两端都收到终值。Fusion 数据来自权威端出站时间戳，Netcode 数据来自接收端的有效状态计数。Netcode 的独立采集用例将两个字段分别设为 1 和 6 帧，12 个物理步内读到 12 次和 2 次。[Fusion 出站测量](../research/fusion/findings/client-audit.md#权威端实际出站的对象状态) · [原版分频指令](../research/fusion/findings/property-binding.md#原版调用与指令证据) · [Netcode 版本与复现](roadmap.md) · [Netcode 采集用例](../task/godot-platform/验收/属性同步性能.md#配置普通属性的采集间隔)
+
+对大量怪物，先按字段时效分配采集频率，再按接收方需求和预算分配发送频率。近处运动取较快的采集频率，低频显示字段可延长采集间隔。发送吞吐成为瓶颈时，按对象或兴趣区域降低下行频率，保留生成和写权交接的完整基线。若降低发送频率后，额外采集的中间值没有进入后续差量，也无其他消费者，则这部分 getter 与转换是可省的开销。独立考察采集期、发送期和渲染应用的延迟，避免两个周期同时拉长后增加状态陈旧度。[字段采集实现](../core/state/layout.cpp) · [房主发送循环](../core/session/game_session.cpp) · [按接收方计算发送频率](../core/state/replication.cpp)
+
+### 用同一只怪区分采集与发送
+
+下面是算例。怪物已建立基线，位置 X 在第 1 到第 8 个物理步依次变为 1 到 8，血量在第 5 步由 100 降到 70 后保持不变。为展示调度差异，假定发送机会在第 2、4、6、8 步之后，连接无背压，分频 2 的对象在第 4、8 步后到期。表中是发送机会时可用于生成快照的状态。血量保持相同时，已确认的值可由差量省略。
+
+| 配置 | 位置 getter / 血量 getter | 第 2 步 | 第 4 步 | 第 6 步 | 第 8 步 |
+| --- | ---: | --- | --- | --- | --- |
+| Fusion `update_interval=1` | 8 / 8 | (2, 100) | (4, 100) | (6, 70) | (8, 70) |
+| Fusion `update_interval=2` | 8 / 8 | — | (4, 100) | — | (8, 70) |
+| Netcode 位置采集 1 帧，血量采集 4 帧，发送除数 1 | 8 / 2 | (2, 100) | (4, 100) | (6, 100) | (8, 70) |
+
+Netcode 示例中的血量相位为第 4、8 步。第 6 步的位置可用新采样，血量继续用上次采样 100。Fusion 示例中第 5 步已读到 70，分频 2 时等到第 8 步才让对象进入发送扫描。两条路径在示例里都可以让血量延后，但延后发生在不同阶段。Netcode 按配置只调用到期字段的 getter，其余字段沿用上次的采样值，后续仍需提交并处理对象状态。写权就绪后的可选 `want_authority(true, N)` 在 `N > 1` 时还会对采集施加会话 tick 条件。普通房间的默认会话步长为 30 ms，注册预测模型时原生房间用 16 ms，物理时钟独立。[Godot 采样及提交](../engineplatform/godot/scene_binding.cpp) · [Core 采样日程](../core/state/layout.cpp) · [归档的双端计数](../task/godot-platform/验收/属性同步性能.md#配置普通属性的采集间隔)
+
+### 发送分频与差量扫描顺序
+
+Fusion 555 的普通出站路径按 `Notify CanQueue → 对象本地发送分频 → Words/Shadow 扫描 → ACK 阈值筛选 → 编码` 推进。Netcode 持权客机也在执行状态编码和 `Shadow` 扫描之前检查本地对象的发送除数。Netcode 房主下行先核对该连接的快照预算，随后枚举候选对象并消费 `pending_scan`，再核对接收方的 ACK、基线、依赖和发送除数。已建立基线且到期的普通差量才进入逐字段或逐 word 编码。一次扫描更新对象的共享 `Shadow`，后续有变更时才需再次扫描。房主下行分频可减少该接收方的差量筛选、编码和下发，候选遍历和待处理的 `Shadow` 扫描仍有开销。[Fusion 偏移与跳转](../research/fusion/findings/property-binding.md#原版调用与指令证据) · [Netcode 持权上行](../core/session/object_authority.cpp) · [Netcode 预算](../core/session/game_session.cpp) · [房主下行顺序](../core/state/replication.cpp)
+
+例如远端已确认一个位置 `(10, 5)`，下一次状态为 `(12, 5)`。已协商逐 word 且符合编码条件时，Netcode 的测试断言只发 X 所在 word。若后来位置回到 `(10, 5)`，需要看中间是否执行过扫描以及该接收方的 ACK。如果两次采样都发生在同一次扫描前，已有用例断言该瞬态不产生差量。若中间扫描已记录 `(12, 5)`，之后的 `(10, 5)` 会产生新的 word 版本，由各连接分别根据 ACK 决定是否携带。Fusion 同样分开保存上次扫描值和发送确认阈值，但该构建的本地对象分频会阻止普通出站路径在未到期时进入扫描。这是比较发送工作量时需要对齐的条件。[差量与瞬态回归](../tests/core/replication_test.cpp) · [Fusion Shadow 与 ACK](../research/fusion/findings/property-binding.md#原版调用与指令证据)
+
+### 空间兴趣与接收方发送频率
+
+两端都把空间对象划入格子，并按接收方订阅的格子选择下发对象。同一对象可对不同接收方使用不同的下发间隔。[Fusion Godot AOI](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/interest-area) · [Netcode Godot AOI](specs/godot-scene-sync.md#空间兴趣与输入预测)
+
+| 环节 | Fusion Godot Shared | Netcode Godot |
+| --- | --- | --- |
+| 分发端 | Photon Cloud | 玩家房主 |
+| 空间区域 | 格子尺寸可配置，支持方形、圆形及扇形，3D 可选 XZ 或 XY 投影 | 固定格尺寸。2D 枚举方形邻域，3D 枚举立方邻域 |
+| 距离降频 | `base_send_rate` 和 `decay_mode` 按圈给出均匀、倍增或线性频率 | 每个 `NetcodeInterestArea` 设置一个 `send_divisor`。重叠格子用较小的区域除数，再与对象发送除数取较大值 |
+| 重入验证 | Preview 555 双端实测用户兴趣键取消订阅后本地对象释放，重订阅后收到当前基线 | 原生双端 `simulation` 覆盖空间格离开和重新进入后的最新状态恢复，以及启用保留写者兴趣时的区外提交 |
+
+两边的 AOI 都作用于按接收方下发。Fusion 555 已实测的本地 `update_interval` 和 Netcode 持权客机的 `update_interval` 还会独立限制上行。Netcode 两层区域的降频算例以及对象与区域除数的组合见配置规格。[Netcode 配置与算例](specs/godot-scene-sync.md#空间兴趣与输入预测) · [Fusion 用户键实测](../research/fusion/findings/client-audit.md#shared-房间里的属性究竟怎样同步) · [Netcode 空间回归](../tests/godot_native/advanced.gd)
+
+从框架仓根目录用幸存者随附的 SDK 分别复核对象发送间隔和空间重入。`cadence` 关注两端的有效状态数及终值，`simulation` 关注区内外切换、当前基线和写者保留。[双端验证脚本](../tools/verify_godot_native.py)
+
+```powershell
+python -B tools/verify_godot_native.py --addon ../examples/horde-survivors-3d/addons/netcode --case cadence
+python -B tools/verify_godot_native.py --addon ../examples/horde-survivors-3d/addons/netcode --case simulation
+```
+
+### 1024 怪的对照读法
+
+交接报告的 C 档原样回放中，权威根属性采样与提交平均耗时为房主 4.162 ms、客机 3.847 ms，TCP provider 收发平均为 0.127 ms、0.135 ms，按显示帧统计。房主快照筛选与生成平均为 0.282 ms，批量压缩为 0.587 ms。客机远端怪物快照间隔 P95 为 106.169 ms，状态年龄 P95 为 150 ms。这些数据来自指定历史构建和同机回环。[压力场景交接及统计口径](../../examples/task/horde-survivors-3d/1024怪压力场景卡顿交接.md)
+
+固定怪物数量、双方写权、镜头、随机种子、物理步和网络条件。一组只改采集频率，比较字段 getter 数、取值耗时、转换和提交耗时，再检查客机状态年龄与终态。另一组只改发送频率，比较候选数、实际扫描数、编码记录数、包与字节数、预算让步和客机快照间隔。两边显示帧时分别报告。房间推进同时包含收包处理、ACK、构包、压缩和传输；快照间隔变长时，分别核对采集时间、房主发出时间和客机应用时间，才能确定停顿落在哪一段。[分项指标](../../examples/task/horde-survivors-3d/1024怪压力场景卡顿交接.md#整帧分布)
+
 ## 逐 word 复制实现
+
+Netcode 与 Fusion 都将当前状态和上次扫描状态分开保存，再以接收方的确认进度选择变更 word。Netcode 房主下行按对象版本确认，持权客机上行按授权代次内的样本序号确认。完整基线、量化和兼容格式的选择见现行规格。历史实测另列出固定构建的包大小。[状态布局与差量](specs/property-binding.md#状态布局和差量) · [现行收发](architecture.md#一次状态更新怎样收发)
+
+## 历史对照与构建证据
+
+### 2026-11-25 逐 word 修复版
 
 本节以 `netcode` 提交 `9828d9e` 和 `examples` 提交 `25925e5` 的实现为准。`Words` 保存当前采样，`Shadow` 保存上次发送扫描结果，逐 word 版本独立于 ACK。模板固定字段偏移，客端保留最近提交的 `Words` 供增量合并，并保留解码值供引擎应用。Fusion Core 的公开契约使用 word 变更 tick，本项目使用对象版本或授权样本序号。字符串使用有界内联槽，Fusion 可用对象字符串堆。[Netcode 内存布局图](specs/property-binding.md#状态布局和差量) · [Fusion Core 对象与 Shadow](https://doc.photonengine.com/fusion-core/v3/manual/objects#shadow-buffer) · [Fusion 序列化](https://doc.photonengine.com/fusion-core/v3/manual/serialization)
 
@@ -28,15 +92,15 @@ flowchart LR
 
 两端按连接协商 word 能力。首次或重入的完整基线、旧 SDK、启用量化的模板和更短的字段表示走字段格式。量化切换使用新版本完整基线，迟到的旧投影按版本过滤。授权引用的版本也会为相应接收方补齐。一个对象的 `Vector2` 只改一个分量时，按字段格式计算未压缩游戏负载为 63 B，逐 word 回归直接断言为 54 B。该数字适用于具体字段值和单对象记录，完整场景字节数还受变更密度、包头与压缩影响。[下行编码与 ACK](../core/state/replication.cpp) · [上行与授权](../core/session/object_authority.cpp) · [包长回归](../tests/core/replication_test.cpp) · [SDK 实测范围](sdk-validation.md#逐-word-修复版开发安装)
 
-## sync-lab 迁移前的属性状态收发
+### sync-lab 迁移前的属性状态收发
 
-本节及后续旧车场对照记录迁移前的字段编码基线。sync-lab 随附的插件仍可用于复现这组抓包和性能结果。
+本节及后续旧车场对照记录迁移前的字段编码基线。复现本节抓包和性能结果时，使用下述标识的历史插件。工作区现在随附的插件版本可从 SDK 验收页核对。[SDK 来源与版本](sdk-validation.md#选择要验收的-sdk)
 
 Netcode 基线使用 sync-lab 随附的 Windows Release C++ 构建 `5ce4ee1e67e62812/cbd0dce8d269280e`、原生 Shared、TCP 和 `apply_proxy_changes_only=true`。Fusion 使用原版 Godot Shared Authority Preview 555。已核对 sync-lab 本机 Fusion Windows 编辑器 DLL 的 SHA-256 与 555 指纹一致。Fusion 的调用和内存偏移来自同版本 Linux 原生库，普通字段行为另有 Web 双端验证。Photon Cloud 内部存储和服务端包处理细节缺少独立证据。[随附 Netcode 打包](../task/godot-platform/验收/T5.md#sync-lab-随附插件部署) · [Fusion 构建指纹](../research/fusion/builds/racing-3.0.0.md) · [Fusion 静态调用与 Web 实测](../research/fusion/findings/property-binding.md)
 
 两边都先在本机保存状态，用独立的确认进度筛选变更，再把接收状态交给引擎。此版本的差异集中在内存单位、差量粒度、房间分发位置、确认对象和应用调度。下图表达字段、缓冲和索引的关系。Netcode `std::variant` 的大小和对齐由编译器决定。[Fusion 对象与 Words](https://doc.photonengine.com/fusion-core/v3/manual/objects)
 
-### 内存结构
+#### 内存结构
 
 ```mermaid
 flowchart TB
@@ -73,7 +137,7 @@ Netcode 保留完整的类型化对象值。`Values` 是 `std::vector<Value>`，
 
 Fusion 把属性按固定 word 偏移放到 `Words[]`，`Shadow[]` 保存上次扫描值。`WriteObjectRoot` 比较两者时更新 `Shadow` 和逐 word 变更 tick。`PacketDelivered` 独立推进发送端看到的房间确认阈值。因此 `Shadow` 已经等于 `Words` 时，该 word 仍可能待补发。555 Linux 的对象 `+0x1e8`、`+0x1f8` 分别用于读取 `Words`、`Shadow` 的数组指针，`+0xc8` 指向逐 word 记录，`+0xc0` 被用作对象确认阈值。字符串堆单独做变化记录。[Fusion Shadow 指令与确认字段](../research/fusion/findings/property-binding.md#core-中的-shadow-与确认布局) · [Fusion StringHeap](https://doc.photonengine.com/fusion-core/v3/manual/string-heap)
 
-### 收发流程
+#### 收发流程
 
 ```mermaid
 flowchart TB
@@ -110,7 +174,7 @@ Netcode 的物理步采样和房间空闲帧推进分开。普通 Shared 房间�
 
 Fusion 的公开 Core 循环是 `UpdateFrameBegin` 服务网络与应用接收包，`UpdateFrameEnd` 按发送时机处理脏 word。555 Godot 在线普通字段探针中，稳定权威字段 getter 次数跟随物理步。接收侧原版消费对象更新标记，再比较解码 Variant。Netcode 也省掉稳定代理的 getter 和 setter，但入口是每个已绑定代理检查对象 revision，变了才比较 Core 缓存的字段。Netcode 首次、AOI 重绑和写权代次变化走完整基线，其它字段类型和插值路径按各自合同处理。[Fusion 帧循环](https://doc.photonengine.com/fusion-core/v3/manual/frame-loop) · [Notify Game 的投递语义](https://doc.photonengine.com/fusion-core/v3/reference/notify-api) · [555 代理标记与回写](../research/fusion/findings/property-binding.md#接收更新标记与普通字段回写) · [Netcode 代理实现](../core/session/script_game.cpp)
 
-### 线上数据形式
+#### 线上数据形式
 
 ```text
 Netcode TCP 消息外层
@@ -163,13 +227,15 @@ Fusion 555 状态链路，已核对的结构层级
 
 以上是自研运行结果。原版参考、验收范围与同引擎双进程证据分别见[本轮对照计划](../task/gameplay-components/执行计划.md)、[玩法契约](specs/game-session.md#玩法字段命名调用与挂载组件)和[本机报告](../task/gameplay-components/验收/本机.md)。
 
-第 1 至 9 节保留初版车场与当时原版构建的逐项比较。文中的房主集中写入、两类字段和全场广播均指该历史版本；后续实现进度见第 10 节及[能力路线图](roadmap.md)。
+### 早期 Direct 车场
+
+第 1 至 9 小节保留初版车场与当时原版构建的逐项比较。文中的房主集中写入、两类字段和全场广播均指该历史版本。第 10 小节收录 2026-11-21 前后的首次扩展。近期实现和验收见[能力路线图](roadmap.md)。
 
 **改造前最接近 Fusion 的部分是状态复制。** 两边都把引擎绑定、权威状态、差量选择、接收应用分开，并用最后变更记录与确认进度驱动重发。**影响架构最大的差异是权威和分发拓扑。** Racing 由各对象所属客户端提交状态，经 Photon Cloud 分发。最初的车场版本由同一个房主模拟整个世界，再直接同步给各客人。这个差异决定了输入怎么走、谁发 ACK、掉线后从哪里恢复。
 
 自研侧以本仓库的 C++17 `core/`、车场运行时和 Windows x64 的 Godot、Cocos2d-x 与 Unity 适配器为准。原版以本地 **Fusion Godot Racing 3.0.0 Shared Authority** 随包源文件与指纹已核对的 Linux 原生库为静态证据。原版另有 Windows 编辑器运行证据和 Web 原版 Shared、Host 两个普通玩家进程的在线观测。本文只比较客户端和可观察的房间结果。[Netcode 状态收发图](architecture.md#一次状态更新怎样收发) · [Fusion 原版调用与指令证据](../research/fusion/findings/property-binding.md#原版调用与指令证据) · [原版构建指纹](../research/fusion/builds/racing-3.0.0.md)
 
-## 1. 模块、进程与权威
+#### 1. 模块、进程与权威
 
 2026-11-20 的补充拆解追到了预测输入、RPC 分流、对象依赖、字符串堆、时钟和刚体校正的原生分支。Windows 离线探针另测了原车的实际配置、类型布局与 getter。后续对照补齐了 295 个注册方法、两个命名空间的 360 个函数起点及原版双端房间轨迹。[客户端拆解与项目差距](../research/fusion/findings/client-audit.md)
 
@@ -183,7 +249,7 @@ Fusion 555 状态链路，已核对的结构层级
 
 Racing 中每个客户端都可以是自己车辆的写入者。场景 `vehicle.tscn` 的 `owner_mode = 1` 与随包 `FusionEnums.cs` 的 `PlayerAttached = 1` 对应，车辆脚本使用 `has_authority()` 决定谁写。自研车场中，`Match` 用连接识别驾驶者，再在房主模拟中写值。把引擎从 Godot 换成 Cocos，传输协议与房主写权保持一致。[Fusion 拓扑](https://doc.photonengine.com/fusion-core/v3/getting-started/modes-and-topologies) · [Godot 对象权威](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/replication/ownership-modes) · [本项目构建边界](../core/CMakeLists.txt) · [车场调度](../../examples/yard/shared/match.cpp)
 
-## 2. 同一个油门字段怎样走完整链路
+#### 2. 同一个油门字段怎样走完整链路
 
 以客人在本机把输入从 `0` 改为 `0.75` 为例。这里统一数值做对照。Racing 的 `net_input_x` 是左右输入，自研车场的同名标记字段记录油门，两者的业务含义由各自示例定义。
 
@@ -197,7 +263,7 @@ Racing 中每个客户端都可以是自己车辆的写入者。场景 `vehicle.
 
 因此，对自研车场按键后收到本机回写的 `0.75`，已经经过客人上行和房主模拟再下行。对 Racing 的对象权威端，脚本赋值后就可读取自己写入的值。它向云端提交后，其他客户端才收到该值。[原版属性绑定指令](../research/fusion/findings/property-binding.md) · [原版字段复制](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/replication/syncing-properties) · [自研输入与模拟](../../examples/yard/shared/match.cpp) · [Godot 显示应用](../../examples/yard/godot/yard/replicator.gd)
 
-## 3. 对象身份、布局与绑定缓存
+#### 3. 对象身份、布局与绑定缓存
 
 | 项目 | Fusion Core v3 | 初版车场 |
 | --- | --- | --- |
@@ -208,7 +274,7 @@ Racing 中每个客户端都可以是自己车辆的写入者。场景 `vehicle.
 
 按内存职责看，Fusion 用两份同尺寸 word 数组承载当前值和上次扫描值，再配逐 word 变更记录。我们的权威对象用最近一次采样同时承担当前状态与下次比较基准。若比较实际内存，占用还取决于对象记录、容器容量、连接数和引擎侧缓存，单看一个字段的线上字节数无法回答。[Fusion 类型和布局](https://doc.photonengine.com/fusion-core/v3/manual/architecture) · [Fusion 对象缓冲](https://doc.photonengine.com/fusion-core/v3/manual/objects) · [原版布局探针](../research/fusion/probes/README.md) · [自研类型](../core/state/replication.hpp)
 
-## 4. Shadow、ACK 与丢包重发
+#### 4. Shadow、ACK 与丢包重发
 
 | 机制 | Fusion Core v3 权威端上行 | 自研房主下行 |
 | --- | --- | --- |
@@ -221,7 +287,7 @@ Racing 中每个客户端都可以是自己车辆的写入者。场景 `vehicle.
 
 Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场更新。tick 102 该 word 无新变化，但云端确认仍停在 100，已经登记的 101 仍可进入下一包。两套算法都把**上一次比较看到的值**和**对面确认到的进度**分别保存，因而能在没有新变化时继续补发。[Fusion Shadow 契约](https://doc.photonengine.com/fusion-core/v3/manual/objects#shadow-buffer) · [原版 Shadow 指令与确认布局](../research/fusion/findings/property-binding.md) · [自研采集、打包与 ACK](../core/state/replication.cpp) · [复制回归](../tests/core/replication_test.cpp)
 
-## 5. 传输、包格式与 RPC
+#### 5. 传输、包格式与 RPC
 
 | 维度 | Fusion Core v3 | 初版车场 |
 | --- | --- | --- |
@@ -234,7 +300,7 @@ Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场�
 
 开门展示了状态和事件的职责。客人从自己的车发 `TryOpen`。房主校验车辆归属和距离，成功时改写门的 `is_open`，也可广播 `RoomNotice`。`RpcAck` 只表示收到对应可靠序列，开没开门从业务回复或权威字段判断。Fusion Godot 同样把迟加入需要看到的结果放到复制属性中，一次性 RPC 随调用投递。[房间与对象 RPC 规格](specs/rpc.md) · [开门实现](../../examples/yard/shared/match.cpp) · [Fusion Godot RPC](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/rpcs/basics)
 
-## 6. 创建、销毁、兴趣与重连
+#### 6. 创建、销毁、兴趣与重连
 
 | 场景 | Fusion Core v3 / Racing | 初版车场 |
 | --- | --- | --- |
@@ -246,7 +312,7 @@ Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场�
 
 自研恢复还有一道**开回原车的门槛**。`attach` 为当时存活对象登记最小需确认版本。较新的有效对象版本也能达标，基线对象期间被销毁时用其销毁记录推进。基线达成后房主发 `Ready`，客人同时看到自己的原车才恢复发送控制量。恢复期间新生成的对象继续走常规快照。场景基线是这批对象的最低版本门槛，整个世界无需暂停等一份统一帧。[Fusion 生成和迟加入](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/spawning) · [Fusion Interest Area](https://doc.photonengine.com/fusion-core/v3/manual/interest-area) · [Realtime 房间重入](https://doc.photonengine.com/realtime-core/v6/manual/rooms-and-players) · [自研恢复校验](../core/session/room.cpp) · [自研恢复规格](specs/room-rejoin.md)
 
-## 7. 帧循环、预测与显示
+#### 7. 帧循环、预测与显示
 
 | 维度 | Fusion Core v3 / Racing | 初版车场 |
 | --- | --- | --- |
@@ -256,7 +322,7 @@ Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场�
 
 在延迟下，这一区别直接影响体验。我们的客人要经过上行、房主采样和下行才取得新车辆状态，然后画面平滑追上。Shared 权威车的本地输入可直接推进自身逻辑，远端刚体还能根据最近速度外推。Fusion Authority 的输入预测与纠偏是另一条路径，属于产品能力对照。[Fusion 帧循环](https://doc.photonengine.com/fusion-core/v3/manual/frame-loop) · [Fusion Ownership 与输入预测](https://doc.photonengine.com/fusion-core/v3/manual/ownership) · [Godot Forecast](https://doc.photonengine.com/fusion-godot/v3-shared-authority/manual/physics-replication) · [Cocos 插值](../../examples/yard/cocos2dx/replicator.cpp)
 
-## 8. 扩展成本与已验证边界
+#### 8. 扩展成本与已验证边界
 
 | 问题 | 初版车场的实际边界 | Fusion Core v3 可对照项 |
 | --- | --- | --- |
@@ -267,7 +333,7 @@ Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场�
 
 自研四端故障轮记录 150 次丢弃、207 次重复、186 次乱序。冻结后四端的摘要一致，摘要覆盖对象 ID、模板、所属和全部编码字段。这验证指定负载下的恢复与最终一致性。该轮另记录了开门 RPC、属性同步、出生销毁及混合引擎诊断。[Godot 验收报告](../task/godot-platform/验收/验收.md) · [Cocos 验收报告](../task/cross-engine-sync/验收/M6.md) · [原版探针与错误](../research/fusion/probes/README.md) · [现行验证入口](architecture.md#验证与复现)
 
-## 9. 哪些设计借鉴到什么深度
+#### 9. 哪些设计借鉴到什么深度
 
 | 判定 | 具体部分 | 对当时工程的含义 |
 | --- | --- | --- |
@@ -278,7 +344,7 @@ Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场�
 
 现行 Netcode 由三种引擎复用同一个 Core，各自提供同引擎联机。复制层借鉴 Fusion 的 Shadow、变化标记和确认进度。对照时最应保持清楚的是两个逻辑边界，即 Fusion 的权威端对云房间与自研房主对某个客人。[本项目引擎边界](decisions/engine-boundary.md) · [传输设计来源](decisions/game-transport.md) · [首版运行契约](decisions/first-edition-runtime.md)
 
-## 10. 当前项目的改动顺序与交付能力
+### 10. 当前项目的改动顺序与交付能力
 
 这份历史清单记录了通用游戏同步框架的实施顺序。客户端写权已列入核心契约，游戏按对象选择写入者。离散机关验证授权、提交、分发和回收，赛车另行验证连续运动与输入重演。[框架契约与接入边界](specs/object-authority.md) · [原版双端实测](../research/fusion/findings/client-audit.md)
 
@@ -289,7 +355,7 @@ Fusion 的对应演算是对象 word 在发送 tick 101 变更，Shadow 当场�
 | 3. 可选的输入预测和呈现 | 让可预测模型挂接输入历史、同一步检查点和重演，按模型选直接呈现、插值或有界外推。 | 拼图无须运行模拟也可同步，角色可在等待回包时响应，回合倒计时可直接用网络时间显示。 |
 | 4. 分发范围和场景 | 按每位接收者筛选可见对象，补齐重新进入或换图后的基线与对象依赖。 | 观察者只接收所需对象，重新进入后看到当前状态，世界中已销毁的对象保持缺席。 |
 
-### 原改造清单与现行实现
+#### 原改造清单与现行实现
 
 截至 2026-11-21，四项均已有运行时入口。固定步回放和快照插值在 Core，可由其他玩法提供状态、输入和单步函数。通用字段配置可直接加载背包或计分板模板，场景分发可按每位玩家的对象集合过滤。车场提供三引擎验证，拼图覆盖离散操作、不同玩家的可见集合、跨场景依赖和重入。下表留作改造前的需求与对照。[通用预测](../core/state/prediction.hpp) · [配置入口](../core/state/layout.hpp) · [按玩家复制](../core/state/replication.hpp) · [验收](../task/cross-engine-sync/验收/M6.md)
 

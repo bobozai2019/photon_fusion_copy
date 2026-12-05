@@ -86,12 +86,12 @@ present(render_time) → 输出可视姿态，采集下一步输入独立进行
 ### Godot 4.7.1，GDExtension 使用 godot-cpp 4.5
 
 - 现为 `yard.gd::_process → bridge.advance() → Runner`，随后才读手动驾驶输入。把通用物理绑定移入 `engineplatform/godot`，样例负责车辆工厂与界面。共用模型模式在固定步锁存输入，`_process` 绘制呈现姿态；调整手动输入采集顺序以免多等一帧。节点删除/重建按 ObjectID 或有效实例重绑。[场景入口](../../../examples/yard/godot/yard/yard.gd) · [扩展桥](../../../examples/yard/godot-native/bridge.cpp)
-- 原生 `RigidBody2D/3D` 路径在 `_integrate_forces(state)` 等安全点提交恢复或速度修正。该回调对应单个刚体，应建立世界级完成边界，用同一已完成步的样本汇总后再发布。首轮用带帧号的落体与碰撞探针标定读取的是步前还是步后，物理多线程开启时明确传递所有权。扩展若直接绑定物理类，需要扩充当前仅列 `RefCounted` 和 `OS` 的构建 profile。[Godot 物理状态接口](https://docs.godotengine.org/en/4.7/classes/class_rigidbody3d.html) · [扩展构建清单](../../engineplatform/godot/build_profile.json)
+- 原生 `RigidBody2D/3D` 路径在 `_integrate_forces(state)` 等安全点提交恢复或速度修正。该回调对应单个刚体，应建立世界级完成边界，用同一已完成步的样本汇总后再发布。首轮用带帧号的落体与碰撞探针标定读取的是步前还是步后，物理多线程开启时明确传递所有权。当前扩展构建清单已包含 `RigidBody2D`、`RigidBody3D` 和二维物理状态类。接入其他物理 API 时核对目标类是否在清单中。[Godot 物理状态接口](https://docs.godotengine.org/en/4.7/classes/class_rigidbody3d.html) · [扩展构建清单](../../engineplatform/godot/build_profile.json)
 - 本机构建的 4.5 `extension_api.json` 中，`PhysicsServer2D/3D` 没有公开 step，`_step` 位于实现后端的 Extension 虚方法。首轮原生后端支持权威同步、远端插值和经验证的速度纠偏；需要任意次回放时使用共用模型，或另行实现可独立单步的后端。用实测的独立 world 步数、接触和恢复误差决定是否提升能力。[Godot 2D Server](https://docs.godotengine.org/en/4.7/classes/class_physicsserver2d.html) · [Godot 3D Server](https://docs.godotengine.org/en/4.7/classes/class_physicsserver3d.html)
 
 ### Cocos2d-x 4
 
-- 现有 Windows 目标显式设置 `CC_USE_PHYSICS=0` 和 `CC_USE_3D_PHYSICS=0`。共用车场模型可以直接预测。把 `YardScene::update` 的手动输入采样放到固定步之前，`Replicator::render` 把返回的呈现姿态写到显示节点。新增原生物理采用独立构建选项，并验证相应外部依赖的 x64 链接与发布。[CMake 目标](../../engineplatform/cocos2dx/CMakeLists.txt) · [场景入口](../../../examples/yard/cocos2dx/scene.cpp)
+- 车场共用模型直接预测车辆，呈现层按模型结果更新显示节点。Windows 宿主按 `NETCODE_CHIPMUNK` 和 `NETCODE_BULLET` 是否提供依赖分别设置 `CC_USE_PHYSICS` 和 `CC_USE_3D_PHYSICS`。本机车场 Release 验收构建启用了两者。外部工程配置 SDK 时，令 `NETCODE_COCOS_PHYSICS2D` 和 `NETCODE_COCOS_PHYSICS3D` 与宿主匹配，并核对 x64 链接和净装。[车场宿主选项](../../../examples/yard/cocos2dx/CMakeLists.txt) · [平台 SDK 选项](../../engineplatform/cocos2dx/CMakeLists.txt) · [净装验收](../sdk-validation.md#复现)
 - 原生 2D 路径使用 Chipmunk。启用物理场景后 `setAutoStep(false)`，每个固定子步调用一次 `PhysicsWorld::step(dt)`。本地 Windows 源在手动分支直接调用 `cpSpaceStep`，步进还会同步节点/刚体及延迟增删。隔离重演世界，避免画面插值改变下一步刚体输入。[Cocos 4 PhysicsWorld](https://docs.cocos2d-x.org/api-ref/cplusplus/v4x/d8/d63/classcocos2d_1_1_physics_world.html)
 - 原生 3D 单独接 Bullet。相邻 v4 源的 `Scene::stepPhysicsAndNavigation` 自动调用 `Physics3DWorld::stepSimulate`，后者调用 `stepSimulation(dt, 3)`。应使用独立 world 或接管场景唯一驱动点，并显式验证 Bullet 内部子步和余时。2D 的 autoStep 开关只管 2D。两种后端各验一次睡眠唤醒、移除物体和有效步数，再开放对应模式。[Cocos 4 场景步进](https://github.com/cocos2d/cocos2d-x/blob/v4/cocos/2d/CCScene.cpp) · [Cocos 4 Bullet 包装](https://github.com/cocos2d/cocos2d-x/blob/v4/cocos/physics3d/CCPhysics3DWorld.cpp)
 

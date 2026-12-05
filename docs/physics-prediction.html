@@ -92,7 +92,7 @@ main{padding-bottom:40px}section{margin-top:45px}.sectiontag{color:var(--green);
   <div class="platform">
     <article><h3>Unity</h3><p>共用模型预测自车，C# 主线程处理绑定和呈现。原生路径可用独立 PhysicsScene 或 PhysicsScene2D 手动固定步进，确保同一世界只有一个驱动者。</p></article>
     <article><h3>Godot</h3><p>共用模型可以逐步回放。原生刚体在物理安全点采集与纠偏；项目采用的 godot-cpp 4.5 公共绑定未提供等价的独立世界单步入口。</p></article>
-    <article><h3>Cocos2d-x</h3><p>当前构建关闭原生 2D 和 3D 物理，先复用 C++ 车场模型。原生扩展分别接入 Chipmunk 或 Bullet，并分别验证场景和后端的步数。</p></article>
+    <article><h3>Cocos2d-x</h3><p>车场使用共用 C++ 模型预测车辆。宿主可分别启用 Chipmunk 和 Bullet，供二维与三维刚体复制使用。本机车场 Release 验收构建启用了两者。</p></article>
   </div>
   <details class="readout extra"><summary>这些机制怎样对应 UE 与 Fusion？</summary><p>UE 的 Resimulation 会把权威物理帧与本地同帧历史比较，超差时恢复并补演。Fusion 2.1 的 Physics Addon 可在正向与重演 tick 驱动场景；Godot Shared 的刚体 Forecast 用最近的速度估计远端运动。上面的自车实验对应前两者的回放原理，旁观者的有限外推对应后者的用途。原版适用的拓扑和资料见<a href="decisions/physics-prediction.md">设计依据</a>。</p></details>
 </section>

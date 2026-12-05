@@ -107,8 +107,9 @@ func _roster_churn(port: int, folder: String) -> void:
     var until := Time.get_ticks_msec() + 7000
     while not FileAccess.file_exists(folder.path_join("visitor.left")) and Time.get_ticks_msec() < until:
         OS.delay_msec(10)
-    await process_frame
-    await process_frame
+    check(FileAccess.file_exists(folder.path_join("visitor.left")), "host observed churn while observer was paused")
+    # The host records the departure before the observer's TCP stream necessarily delivers it.
+    if not await wait_for(func(): return not _left_players.is_empty(), "observer receives visitor departure"): return
     check(_joined_players == PackedInt64Array([3]) and _left_players == PackedInt64Array([3]),
         "paused observer receives both roster events")
     check(_roster_signal_sizes == PackedInt32Array([3, 2]), "each signal observes its corresponding roster")
@@ -141,6 +142,19 @@ func _nodes() -> void:
     check(sync.replication_root() == first, "restore parent replication root")
     var defaults := NetcodeSharedReplicator.new()
     check(defaults.owner_mode == 0 and defaults.root_replication_mode == 0 and not defaults.interest_destroy_on_exit, "Shared defaults")
+    check(defaults.sample_interval == 0 and defaults.update_interval == 1 and
+        is_equal_approx(defaults.object_interpolation_time, 0.15), "replicator timing defaults")
+    check(sync.interest_mode == NetcodeReplicator.INTEREST_GLOBAL, "global interest by default")
+    sync.user_keys = PackedInt64Array([2, 7])
+    check(sync.interest_mode == NetcodeReplicator.INTEREST_USER, "old multi-key scenes infer User interest")
+    sync.spatial_interest = true
+    check(sync.interest_mode == NetcodeReplicator.INTEREST_AREA, "legacy spatial flag infers Area interest")
+    sync.interest_mode = NetcodeReplicator.INTEREST_GLOBAL
+    var packed := PackedScene.new()
+    check(packed.pack(first) == OK, "pack explicit global mode over legacy keys")
+    var saved := packed.instantiate()
+    check(saved.get_node("Sync").interest_mode == NetcodeReplicator.INTEREST_GLOBAL, "save and reload interest selection")
+    saved.free()
     defaults.free()
     check(sync.replication_config == second.get_node("Sync").replication_config, "two templates share config")
     check(sync.replication_config.properties == [^":value"], "serialized field path")

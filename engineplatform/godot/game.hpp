@@ -65,18 +65,27 @@ class NetcodeGame final : public godot::RefCounted {
         godot::Array fields;
         double age;
         bool baseline;
+        uint64_t corrections = 0;
+        uint64_t recheck = 0;
     };
-    std::optional<ReplicaChange> sync_scene_replica(int64_t id, const godot::Array& sample, bool forecast);
+    std::optional<ReplicaChange> sync_scene_replica(int64_t id, const godot::Array& sample, bool forecast,
+                                                  uint64_t sampled_mask = UINT64_MAX,
+                                                  const netcode::ScriptGame::ReplicaIdentity* writer = nullptr);
+    godot::PackedInt64Array script_replica_identity(int64_t id, bool local_only) const;
+    godot::Dictionary sync_script_fields(int64_t id, const godot::Array& sampled, int64_t mask,
+                                         const godot::PackedInt64Array& writer);
+    godot::Array read_writer_sample(int64_t id);
     std::optional<ReplicaChange> sync_root_replica(int64_t id, const std::pmr::vector<godot::Variant>& sample,
                                                    uint64_t integer_fields);
     struct ReceivedReplica {
         uint64_t mask = 0;
         bool baseline = false;
         netcode::ScriptGame::ReplicaRole role = netcode::ScriptGame::ReplicaRole::Observer;
+        bool invalid = false;
     };
     ReceivedReplica take_received_replica(int64_t id, uint64_t integer_fields,
-                                          std::pmr::vector<godot::Variant>& fields, bool check_pending_creator);
-    int64_t replica_epoch(int64_t id, bool local_only = false) const;
+                                          std::pmr::vector<godot::Variant>& fields, bool check_pending_creator, bool require_baseline);
+    netcode::ScriptGame::ReplicaIdentity replica_identity(int64_t id, bool local_only = false) const;
     void unbind_replica(int64_t);
     bool submit_fields(int64_t,const godot::Array&);
     bool register_rpc(int method, int direction, bool reliable, int max_bytes, bool writer, bool room);
@@ -107,12 +116,13 @@ class NetcodeGame final : public godot::RefCounted {
     int64_t resolve_field(int64_t reference);
     int64_t request_spawn(int schema, int scene);
     bool register_spawn_template(uint32_t template_id, int schema, netcode::ClaimMode mode,
-                                 const godot::PackedInt64Array& keys, bool spatial);
+                                 const godot::PackedInt64Array& keys, bool spatial, uint16_t divisor);
     bool can_request_native_spawn() const;
     bool prepare_spawn(int schema, const godot::Array& fields, netcode::Values& values) const;
     int64_t spawn_template(uint32_t template_id, const netcode::Values& values, bool host);
     bool native_authority(int64_t id) const;
-    bool distribute_native_cell(int64_t object, uint64_t cell);
+    void set_object_update_interval(int64_t object, uint16_t divisor);
+    bool distribute_native_cell(int64_t object, uint64_t cell, uint16_t divisor);
     bool pending_creator(int64_t id) const;
     bool request_despawn(int64_t id, uint64_t reference = 0);
     bool subscribe_local(netcode::InterestKind kind, const std::set<uint64_t>& keys);
@@ -141,7 +151,8 @@ class NetcodeGame final : public godot::RefCounted {
   private:
     template<class Sample>
     std::optional<ReplicaChange> sync_scene_sample(int64_t id, const Sample& sample, bool forecast,
-                                                  uint64_t integer_fields);
+                                                  uint64_t integer_fields, uint64_t sampled_mask = UINT64_MAX,
+                                                  const netcode::ScriptGame::ReplicaIdentity* writer = nullptr);
     double simulation_delta_ = 0.03;
     bool available() const { return game_ && game_->active(); }
     std::map<int,godot::Callable> handlers_;

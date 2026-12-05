@@ -18,6 +18,9 @@ enum SampleKind { RAW, INTEGER, ARRAY, DICTIONARY }
 @export var limits: Dictionary[NodePath,int] = {}
 @export var smooth_properties: Array[NodePath] = []
 @export var angle_properties: Array[NodePath] = []
+@export_range(1, 2147483647, 1) var sync_interval_frames := 1:
+    set(frames): sync_interval_frames = clampi(frames, 1, 2147483647)
+@export var property_sync_intervals: Dictionary[NodePath, int] = {}
 @export_range(0,1,0.01) var smoothing_seconds := 0.15
 
 var schema_id := 0
@@ -43,7 +46,10 @@ var room: WeakRef
 var _bound_actor: WeakRef
 var _native_actor: WeakRef
 var _native_game: WeakRef
-var _baseline_epoch := -1
+var _interval_settings: Dictionary
+var _interval_generation := -1
+var _interval_default := 0
+var _interval_sampler: NetcodeSceneSampler
 
 func replication_root() -> Node:
     if _native_actor: return _native_actor.get_ref()
@@ -64,6 +70,8 @@ func configure_native(actor: Node, sync: NetcodeReplicator) -> void:
         limits.assign(config.limits)
         smooth_properties = config.smooth_properties
         angle_properties = config.angle_properties
+        sync_interval_frames = config.sync_interval_frames
+        property_sync_intervals.assign(config.property_sync_intervals)
     if sync is NetcodeServerReplicator:
         layout_key = "server:" + type_key()
 
@@ -72,8 +80,14 @@ func apply_native_model(fields: Array) -> bool:
     var generation := _binding_generation
     var sampled := sample_fields()
     if generation != _binding_generation or sampled.size() != fields.size(): return false
+    var identity := game._replica_identity(object_id, false)
     _before_apply(true)
-    return _apply_fields(sampled, fields, 0, false)
+    if generation != _binding_generation: return false
+    var complete := _apply_fields(sampled, fields, 0, false)
+    if generation != _binding_generation: return false
+    complete = complete and _same_baseline(identity)
+    if not complete: initialized = false
+    return complete
 
 func set_native_game(session: NetcodeGame) -> void:
     _native_game = weakref(session)
@@ -81,7 +95,11 @@ func set_native_game(session: NetcodeGame) -> void:
 func prime_native_writer() -> bool:
     var baseline := game.sync_replica(object_id, game.read_fields(object_id, false), body_adapter != null)
     if not baseline.get("baseline", false): return false
+    var generation := _binding_generation
+    NetcodeReplicatedObject._begin_baseline(self)
+    var identity := _baseline_identity
     _before_apply(true)
+    if generation != _binding_generation or not _same_baseline(identity): return false
     initialized = true
     return true
 
@@ -279,8 +297,7 @@ func has_authority() -> bool:
 ## True after this writer has applied the incoming baseline for its current grant.
 func is_write_ready() -> bool:
     if game == null or not initialized: return false
-    var state := game.routing_info(object_id, false)
-    return not state.is_empty() and state.player == state.writer and state.epoch == _baseline_epoch
+    return not _baseline_identity.is_empty() and _baseline_identity == game._replica_identity(object_id, true)
 
 func sample_fields() -> Array:
     if not _root_integer_members.is_empty():
@@ -298,6 +315,83 @@ func _sample_for_sync() -> Array:
     var sampler := _root_sampler
     if sampler: return sampler.sample(replication_root(), _encode_root_collection)
     return sample_fields()
+
+func _due_fields() -> int:
+    var frame := Engine.get_physics_frames()
+    if _interval_generation != _baseline_generation or _interval_default != sync_interval_frames or _interval_settings != property_sync_intervals:
+        if not _interval_sampler: _interval_sampler = NetcodeSceneSampler.new()
+        var canonical: Dictionary[NodePath, int] = {}
+        for path: NodePath in property_sync_intervals:
+            canonical[_canonical(path)] = property_sync_intervals[path]
+        var offset := 7 if _uses_body() else 0
+        var intervals := PackedInt32Array()
+        intervals.resize(maxi(1, offset + _paths.size()))
+        for i in _paths.size():
+            intervals[offset + i] = clampi(canonical.get(_paths[i], 0), 0, 2147483647)
+        if not _interval_sampler.configure_intervals(object_id, frame, sync_interval_frames, intervals): return 0
+        _interval_settings = property_sync_intervals.duplicate()
+        _interval_generation = _baseline_generation
+        _interval_default = sync_interval_frames
+    return _interval_sampler.take_due_fields(frame)
+
+func _sample_due_properties(mask: int) -> Array:
+    var generation := _binding_generation
+    var sampled: Array = []
+    var offset := 7 if _uses_body() else 0
+    if offset + _paths.size() == 0: return [true]
+    sampled.resize(offset + _paths.size())
+    if offset and (mask & 1):
+        var motion: Array = body_adapter.sample(replication_root(), teleport_generation, phase)
+        if motion.size() != offset or generation != _binding_generation: return []
+        for i in offset: sampled[i] = motion[i]
+    for i in _paths.size():
+        if not (mask & (1 << (offset + i))): continue
+        var target := _target(_paths[i])
+        if target == null: return []
+        sampled[offset + i] = _read_member(target, _paths[i])
+        if generation != _binding_generation or sampled[offset + i] == null: return []
+    return sampled
+
+func _sync_due_properties(mask: int) -> void:
+    var generation := _binding_generation
+    var writer := _baseline_identity
+    var sampled := _sample_due_properties(mask)
+    if sampled.is_empty() or generation != _binding_generation: return
+    var change := game._sync_sampled_fields(object_id, sampled, mask, writer)
+    if change.is_empty(): return
+    _before_apply(false)
+    if generation != _binding_generation: return
+    var recheck: int = change.recheck
+    var corrections: int = change.mask | recheck
+    var fields: Array = change.fields
+    var offset := 0
+    if body_adapter != null:
+        offset = 7
+        if corrections & 127:
+            var body := replication_root()
+            var motion: Array = body_adapter.sample(body, teleport_generation, phase)
+            if motion.size() != 7 or generation != _binding_generation: return
+            var corrected := motion.duplicate()
+            for i in 7:
+                if corrections & (1 << i): corrected[i] = fields[i]
+            _apply_motion(body, motion, corrected, false, change.age)
+            if generation != _binding_generation: return
+    for i in _paths.size():
+        var bit := 1 << (offset + i)
+        if not (corrections & bit): continue
+        var target := _target(_paths[i])
+        if target == null:
+            initialized = false
+            game.unbind_replica(object_id)
+            return
+        if recheck & bit:
+            var current: Variant = _read_member(target, _paths[i])
+            if generation != _binding_generation or not is_instance_valid(target): return
+            if current == fields[offset + i]:
+                _equal_member(_paths[i])
+                continue
+        _write_member(target, _paths[i], fields[offset + i])
+        if generation != _binding_generation: return
 
 static func _encode_root_collection(value: Variant, kind: String, capacity: int) -> Variant:
     return Values.new().encode(value, kind, capacity)
@@ -353,7 +447,6 @@ func _read_member(target:Node,path:NodePath) -> Variant:
     return session.node_reference(value)
 
 func _before_apply(baseline:bool) -> void:
-    if baseline: _baseline_epoch = game.routing_info(object_id, false).epoch
     if not _root_apply_members.is_empty(): return
     _snap=baseline or has_authority()
     if _snap: _smooth.clear()
@@ -365,18 +458,29 @@ func apply_received_fields(mask: int, fields: Array, baseline: bool) -> void:
     var root := replication_root()
     if root == null: return
     var generation := _binding_generation
+    if baseline: NetcodeReplicatedObject._begin_baseline(self)
+    var identity := _baseline_identity
     if baseline: _before_apply(true)
+    if generation != _binding_generation: return
     var next := 0
     for i in _root_apply_members.size():
         if not (mask & (1 << i)): continue
+        if next >= fields.size():
+            initialized = false
+            game.unbind_replica(object_id)
+            return
         var value: Variant = fields[next]
         next += 1
         if _root_apply_kinds[i] == SampleKind.INTEGER:
-            if value.size() != 8: continue
+            if value.size() != 8:
+                initialized = false
+                game.unbind_replica(object_id)
+                return
             value = value.decode_s64(0)
         root.set(_root_apply_members[i], value)
         if generation != _binding_generation or not is_instance_valid(root): return
-    initialized = true
+    initialized = not baseline or _same_baseline(identity)
+    if not initialized: game.unbind_replica(object_id)
 
 func _apply_fields(sampled: Array, fields: Array, offset: int, baseline: bool, sample_invalidated := false) -> bool:
     if _root_apply_members.is_empty() or offset != 0 or sample_invalidated:
@@ -392,7 +496,7 @@ func _apply_fields(sampled: Array, fields: Array, offset: int, baseline: bool, s
         var member := _root_apply_members[i]
         var integer := _root_apply_kinds[i] == SampleKind.INTEGER
         if integer:
-            if value.size() != 8: continue
+            if value.size() != 8: return false
             value = value.decode_s64(0)
         # A preceding setter can invalidate even a matching sample.
         if matched:
@@ -452,7 +556,13 @@ func _physics_process(dt:float) -> void:
         _pending_refs.clear()
         return
     var generation := _binding_generation
-    super._physics_process(dt)
+    if (sync_interval_frames > 1 or not property_sync_intervals.is_empty()) and is_write_ready():
+        var mask := _due_fields()
+        if mask != 0:
+            if property_sync_intervals.is_empty(): _step_replica(_baseline_identity)
+            else: _sync_due_properties(mask)
+    else:
+        super._physics_process(dt)
     if generation != _binding_generation or _smooth.is_empty(): return
     var weight:=1.0-exp(-dt/maxf(smoothing_seconds,0.0001))
     for path:NodePath in _smooth.keys():
@@ -486,7 +596,6 @@ func unbind() -> void:
     var actor: Node = _bound_actor.get_ref() if _bound_actor else null
     if actor and game: actor.remove_meta(binding_key(game))
     _bound_actor = null
-    _baseline_epoch = -1
     _root_integer_members.clear()
     _root_integer_values.clear()
     _root_integer_bytes.clear()

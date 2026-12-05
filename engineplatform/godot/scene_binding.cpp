@@ -1,6 +1,7 @@
 #include "scene_binding.hpp"
 #include "native_nodes.hpp"
 #include "scene_value.hpp"
+#include <godot_cpp/classes/engine.hpp>
 
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
@@ -169,6 +170,7 @@ Dictionary NetcodeSceneBinding::definition()
     if (!actor || !sync) return {};
     const auto config = sync->get_replication_config();
     const auto automatic = sync->auto_paths();
+    world_motion_ = automatic.has(NodePath(".:global_position"));
     auto paths = automatic.duplicate();
     Dictionary interpolation;
     Dictionary capacities;
@@ -222,7 +224,7 @@ Dictionary NetcodeSceneBinding::definition()
         if (name.is_empty()) return {};
         field.hint = info.get("hint_string", String());
         field.interpolation = interpolation.get(field.path, automatic.has(field.path) ? 1 : 0);
-        if (automatic.has(field.path) && field.path == NodePath(".:rotation")) field.interpolation = 2;
+        if (automatic.has(field.path) && (field.path == NodePath(".:rotation") || field.path == NodePath(".:global_rotation"))) field.interpolation = 2;
         if (name == "integer64") {
             field.kind = Kind::Integer;
             if (i < 64) integer_fields |= uint64_t{1} << i;
@@ -317,7 +319,9 @@ void NetcodeSceneBinding::unbind()
     }
     game_.unref();
     object_ = 0;
-    baseline_epoch_ = -1;
+    require_receive_baseline_ = false;
+    baseline_identity_ = {};
+    interval_config_id_.reset();
     initialized_ = false;
     body_fields_.clear();
     if (body2d_.is_valid()) body2d_->generation = -1;
@@ -331,14 +335,15 @@ void NetcodeSceneBinding::unbind()
 
 bool NetcodeSceneBinding::is_write_ready() const
 {
-    return initialized_ && baseline_epoch_ >= 0 && game_->replica_epoch(object_, true) == baseline_epoch_;
+    return initialized_ && baseline_identity_.round && game_->replica_identity(object_, true) == baseline_identity_;
 }
 
 bool NetcodeSceneBinding::prime_writer()
 {
     const auto baseline = game_->sync_scene_replica(object_, game_->read_fields(object_, false), uses_body());
     if (!baseline || !baseline->baseline) return false;
-    before_apply(true);
+    begin_baseline();
+    prepare_presentation(true);
     initialized_ = true;
     return true;
 }
@@ -402,18 +407,47 @@ Variant NetcodeSceneBinding::read(Field& field, Node* node)
     return {};
 }
 
-Array NetcodeSceneBinding::sample()
+Array NetcodeSceneBinding::sample_body(Node* actor)
+{
+    if (body2d_.is_valid()) return body2d_->sample(static_cast<RigidBody2D*>(actor), teleport_, phase_);
+    return body3d_->sample(static_cast<RigidBody3D*>(actor), teleport_, phase_);
+}
+
+Array NetcodeSceneBinding::sample(uint64_t sampled_mask, Node* spawn_parent)
 {
     auto* actor = root();
     if (!actor) return {};
     if (fields_.empty() && !uses_body()) return Array::make(true);
     const auto generation = binding_;
     Array sampled;
-    if (body2d_.is_valid()) sampled = body2d_->sample(static_cast<RigidBody2D*>(actor), teleport_, phase_);
-    if (body3d_.is_valid()) sampled = body3d_->sample(static_cast<RigidBody3D*>(actor), teleport_, phase_);
-    const auto offset = sampled.size();
+    if (uses_body() && (sampled_mask & 1)) {
+        sampled = sample_body(actor);
+        if (sampled.size() != 7) return {};
+    }
+    const int offset = uses_body() ? 7 : 0;
     sampled.resize(offset + fields_.size());
-    for (std::size_t i = 0; i < fields_.size(); ++i) {
+    // The initial spawn sample precedes add_child. Compose the future root transform
+    // while both nodes are alive, before invoking any authored getters.
+    size_t first = 0;
+    if (spawn_parent && world_motion_) {
+        if (auto* spatial = Object::cast_to<Node3D>(actor)) {
+            auto transform = spatial->get_transform();
+            auto* parent = Object::cast_to<Node3D>(spawn_parent);
+            if (parent && !spatial->is_set_as_top_level()) transform = parent->get_global_transform() * transform;
+            sampled[0] = transform.origin;
+            sampled[1] = transform.basis.orthonormalized().get_euler();
+        } else {
+            auto* canvas = Object::cast_to<Node2D>(actor);
+            auto transform = canvas->get_transform();
+            auto* parent = Object::cast_to<CanvasItem>(spawn_parent);
+            if (parent && !canvas->is_set_as_top_level()) transform = parent->get_global_transform() * transform;
+            sampled[0] = transform.get_origin();
+            sampled[1] = transform.get_rotation();
+        }
+        first = 2;
+    }
+    for (std::size_t i = first; i < fields_.size(); ++i) {
+        if (sampled_mask != UINT64_MAX && !(sampled_mask & (uint64_t{1} << (offset + i)))) continue;
         auto& field = fields_[i];
         auto* node = field.target.is_empty() ? actor : target(field);
         if (!node) return {};
@@ -482,17 +516,19 @@ bool NetcodeSceneBinding::write(Field& field, Node* node, const Variant& encoded
     return binding_ == generation;
 }
 
-bool NetcodeSceneBinding::apply(const Array& sampled, const Array& fields, bool baseline, int offset, bool invalidated)
+bool NetcodeSceneBinding::apply(const Array& sampled, const Array& fields, bool baseline, int offset, bool invalidated, uint64_t mask, uint64_t recheck)
 {
     const auto minimum = offset + int64_t(fields_.size());
     if (fields.size() < minimum || sampled.size() < minimum) return false;
     const auto generation = binding_;
     bool complete = true;
     for (std::size_t i = 0; i < fields_.size(); ++i) {
+        const auto bit = uint64_t{1} << (offset + i);
+        if (!(mask & bit)) continue;
         auto& field = fields_[i];
         const auto& value = fields[offset + i];
         const bool matched = !baseline && sampled[offset + i] == value;
-        if (matched && !invalidated) {
+        if (matched && !invalidated && !(recheck & bit)) {
             field.goal = {};
             continue;
         }
@@ -502,7 +538,7 @@ bool NetcodeSceneBinding::apply(const Array& sampled, const Array& fields, bool 
             continue;
         }
         const ObjectID node_id(node->get_instance_id());
-        if (matched) {
+        if (matched || (recheck & bit)) {
             const auto current = read(field, node);
             if (binding_ != generation || !ObjectDB::get_instance(node_id)) return false;
             if (current == value) {
@@ -541,11 +577,18 @@ void NetcodeSceneBinding::apply_body(const Array& sampled, const Array& fields, 
     }
 }
 
-void NetcodeSceneBinding::before_apply(bool baseline)
+void NetcodeSceneBinding::begin_baseline()
 {
-    if (baseline) baseline_epoch_ = game_->replica_epoch(object_);
+    require_receive_baseline_ = false;
+    initialized_ = false;
+    baseline_identity_ = game_->replica_identity(object_);
+    interval_config_id_.reset();
+}
+
+void NetcodeSceneBinding::prepare_presentation(bool snap)
+{
     if (direct_) return;
-    snap_ = baseline || game_->native_authority(object_);
+    snap_ = snap || game_->native_authority(object_);
     if (snap_) clear_goals();
 }
 
@@ -578,9 +621,8 @@ static Variant interpolate(const Variant& current, const Variant& goal, bool ang
     }
 }
 
-void NetcodeSceneBinding::advance_interpolation(double delta)
+void NetcodeSceneBinding::advance_interpolation(double delta, double smoothing_seconds)
 {
-    constexpr double smoothing_seconds = 0.15;
     const auto generation = binding_;
     const auto weight = 1.0 - std::exp(-delta / smoothing_seconds);
     for (auto& field : fields_) {
@@ -609,19 +651,36 @@ bool NetcodeSceneBinding::apply_model(const Array& fields)
     const auto generation = binding_;
     const auto sampled = sample();
     if (generation != binding_ || sampled.size() != fields.size()) return false;
-    before_apply(true);
-    return apply(sampled, fields, false);
+    const auto identity = game_->replica_identity(object_);
+    prepare_presentation(true);
+    const bool applied = apply(sampled, fields, false);
+    if (generation != binding_) return false;
+    const bool complete = applied && identity.round && game_->replica_identity(object_) == identity;
+    if (!complete) initialized_ = false;
+    return complete;
 }
 
 void NetcodeSceneBinding::apply_change(const Array& sampled, const NetcodeGame::ReplicaChange& change,
                                       bool body, unsigned generation)
 {
-    before_apply(change.baseline);
-    if (body) apply_body(sampled, change.fields, change.baseline, change.age);
+    if (change.baseline) begin_baseline();
+    prepare_presentation(change.baseline);
+    const auto identity = baseline_identity_;
+    const auto mask = change.corrections ? (change.corrections | change.recheck) : UINT64_MAX;
+    if (body && !change.corrections) {
+        apply_body(sampled, change.fields, change.baseline, change.age);
+    } else if (body && (mask & 0x7f)) {
+        // A body applies seven slots together. Keep live values for any uncorrected slots.
+        const Array current = sample_body(root());
+        if (current.size() != 7 || generation != binding_) return;
+        Array corrected = current.duplicate();
+        for (int i = 0; i < 7; ++i) if (mask & (uint64_t{1} << i)) corrected[i] = change.fields[i];
+        apply_body(current, corrected, false, change.age);
+    }
     if (generation != binding_) return;
-    const bool applied = apply(sampled, change.fields, change.baseline, body ? 7 : 0, body);
+    const bool applied = apply(sampled, change.fields, change.baseline, body ? 7 : 0, body, mask, change.recheck);
     if (generation != binding_) return;
-    initialized_ = applied;
+    initialized_ = applied && (!change.baseline || (identity.round && game_->replica_identity(object_) == identity));
     if (!initialized_) game_->unbind_replica(object_);
 }
 
@@ -637,7 +696,7 @@ void NetcodeSceneBinding::set_spatial_position_property(const StringName& proper
     }
 }
 
-void NetcodeSceneBinding::step_root(Node* actor, Variant* sampled_position)
+void NetcodeSceneBinding::step_root(Node* actor, Variant* sampled_position, const netcode::ScriptGame::ReplicaIdentity* writer)
 {
     const auto generation = binding_;
     const auto position_slot = spatial_position_slot_;
@@ -651,6 +710,7 @@ void NetcodeSceneBinding::step_root(Node* actor, Variant* sampled_position)
         if (type == Variant::NIL || ((integer_fields_ & (uint64_t{1} << i)) && type != Variant::INT)) return;
         sampled.push_back(std::move(value));
     }
+    if (writer && !(game_->replica_identity(object_, true) == *writer)) return;
     if (const auto change = game_->sync_root_replica(object_, sampled, integer_fields_)) {
         Array encoded;
         encoded.resize(sampled.size());
@@ -664,7 +724,32 @@ void NetcodeSceneBinding::step_root(Node* actor, Variant* sampled_position)
         *sampled_position = sampled[position_slot];
 }
 
-void NetcodeSceneBinding::step(double delta, Variant* sampled_position)
+uint64_t NetcodeSceneBinding::due_fields(const NetcodeReplicationConfig* config, netcode::FieldSamplingSchedule& schedule, int sample_interval)
+{
+    const auto frame = Engine::get_singleton()->get_physics_frames();
+    const ObjectID id(config ? config->get_instance_id() : 0);
+    const auto revision = config ? config->interval_revision() : 0;
+    if (interval_config_id_ != id || interval_revision_ != revision || last_sample_interval_ != sample_interval) {
+        auto* sync = Object::cast_to<NetcodeReplicator>(ObjectDB::get_instance(sync_id_));
+        if (!sync) return 0;
+        const auto overrides = config ? config->get_property_sync_intervals() : Dictionary();
+        Dictionary canonical;
+        for (const Variant& path : overrides.keys()) canonical[sync->canonical(path)] = overrides[path];
+        // Core slots follow the schema: optional body state, then authored fields.
+        std::vector<uint32_t> intervals(uses_body() ? 7 : 0, 0);
+        for (const auto& field : fields_) intervals.push_back(int(canonical.get(field.path, 0)));
+        if (intervals.empty()) intervals.push_back(0); // RPC-only object's presence field.
+        const bool new_binding = !interval_config_id_.has_value();
+        if (!schedule.configure(object_, frame, sample_interval, intervals, new_binding)) return 0;
+        interval_config_id_ = id;
+        interval_revision_ = revision;
+        last_sample_interval_ = sample_interval;
+    }
+    return schedule.take_due(frame, schedule.has_tick_interval() ? game_->simulation_tick() : 0);
+}
+
+void NetcodeSceneBinding::step(double delta, Variant* sampled_position, const NetcodeReplicationConfig* config,
+                              netcode::FieldSamplingSchedule* schedule, int sample_interval, double interpolation_time)
 {
     if (game_.is_null()) return;
     auto* actor = root();
@@ -679,25 +764,35 @@ void NetcodeSceneBinding::step(double delta, Variant* sampled_position)
         for (auto& field : fields_) field.reference = 0;
         return;
     }
-    if (direct_ && initialized_) {
-        step_root(actor, sampled_position);
+    const bool field_intervals = sample_interval > 1 || (config && config->has_property_intervals());
+    const bool scheduled = schedule && (schedule->has_tick_interval() || field_intervals) && is_write_ready();
+    const auto due = scheduled ? due_fields(config, *schedule, sample_interval) : UINT64_MAX;
+    if (!due) return;
+    const bool partial = scheduled && config && config->has_property_intervals();
+    const auto writer = baseline_identity_;
+    if (!partial && direct_ && initialized_) {
+        step_root(actor, sampled_position, scheduled ? &writer : nullptr);
         return;
     }
     const auto generation = binding_;
     const bool body = uses_body();
-    const auto sampled = initialized_ || body ? sample() : game_->read_fields(object_, false);
+    const auto mask = partial ? due : UINT64_MAX;
+    const auto sampled = initialized_ || body ? sample(mask) : game_->read_fields(object_, false);
     if (generation != binding_ || sampled.is_empty()) return;
-    if (const auto change = game_->sync_scene_replica(object_, sampled, body)) {
+    if (scheduled && !partial && !(game_->replica_identity(object_, true) == writer)) return;
+    if (scheduled && sampled_position && spatial_position_slot_ >= 0)
+        *sampled_position = sampled[spatial_position_slot_];
+    if (const auto change = game_->sync_scene_replica(object_, sampled, body, mask, partial ? &writer : nullptr)) {
         apply_change(sampled, *change, body, generation);
         if (generation != binding_) return;
-    } else if (body && !body_fields_.is_empty() && !game_->native_authority(object_)) {
+    } else if (!partial && body && !body_fields_.is_empty() && !game_->native_authority(object_)) {
         const auto custom = sampled.slice(7);
         if (custom != body_fields_) {
-            before_apply(false);
+            prepare_presentation(false);
             apply(custom, body_fields_, false);
         }
     }
-    if (!direct_) advance_interpolation(delta);
+    if (!direct_) advance_interpolation(delta, interpolation_time);
 }
 
 NetcodeSceneBinding::ReceiveResult NetcodeSceneBinding::receive(bool check_pending_creator)
@@ -706,19 +801,29 @@ NetcodeSceneBinding::ReceiveResult NetcodeSceneBinding::receive(bool check_pendi
     auto* actor = root();
     if (!actor) return ReceiveResult::Unavailable;
     RootPropertyValues values;
-    const auto update = game_->take_received_replica(object_, integer_fields_, values.fields, check_pending_creator);
+    const auto update = game_->take_received_replica(object_, integer_fields_, values.fields, check_pending_creator, require_receive_baseline_);
     if (update.role == netcode::ScriptGame::ReplicaRole::Writer) return ReceiveResult::Writer;
     if (update.role == netcode::ScriptGame::ReplicaRole::PendingCreator) return ReceiveResult::PendingCreator;
+    if (update.invalid) {
+        // The Core cursor has consumed this revision. Retry the full state once a field changes.
+        initialized_ = false;
+        require_receive_baseline_ = true;
+        return ReceiveResult::Unchanged;
+    }
     if (!update.mask) return ReceiveResult::Unchanged;
-    if (update.baseline) before_apply(true);
+    if (update.baseline) {
+        begin_baseline();
+        prepare_presentation(true);
+    }
+    const auto identity = baseline_identity_;
     const auto generation = binding_;
     for (std::size_t i = 0, next = 0; i < fields_.size(); ++i) {
         const auto bit = uint64_t{1} << i;
         if (!(update.mask & bit)) continue;
-        if (next >= values.fields.size()) return ReceiveResult::Applied;
         actor->set(fields_[i].member, values.fields[next++]);
         if (generation != binding_ || !UtilityFunctions::is_instance_id_valid(root_id_)) return ReceiveResult::Applied;
     }
-    initialized_ = true;
+    initialized_ = !update.baseline || (identity.round && game_->replica_identity(object_) == identity);
+    if (!initialized_) game_->unbind_replica(object_);
     return ReceiveResult::Applied;
 }

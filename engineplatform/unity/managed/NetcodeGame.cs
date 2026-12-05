@@ -90,6 +90,12 @@ namespace Netcode
         static readonly Type[] fieldTypes = { typeof(float),typeof(bool),typeof(int),typeof(Vector2),typeof(Vector3),
             typeof(Quaternion),typeof(string),typeof(int[]),typeof(float[]),typeof(Vector4),typeof(Color),typeof(ulong),
             typeof(byte[]),typeof(Vector2[]),typeof(Dictionary<int,int>),typeof(LinkedList<int>) };
+        internal ushort ReplicaSchema(uint id) => handle == IntPtr.Zero ? (ushort)0 : ng_schema(Handle, id);
+        internal bool ReplicaField(ushort schema, int slot, out ushort id, out Type type) {
+            bool found = ng_fields(Handle, schema, slot, out int kind, out id) == 1;
+            type = found ? fieldTypes[kind] : null;
+            return found;
+        }
         public bool BindCallable(string name,ushort id,ushort schema,RpcDirection direction,bool reliable,
                                  Delegate handler,bool writer=false,bool room=false) {
             if(handler==null) return false;
@@ -302,7 +308,7 @@ namespace Netcode
         [DllImport(Plugin, CallingConvention=ABI)] static extern uint ng_resolve_field(IntPtr game,ulong reference);
         readonly Dictionary<uint, NetcodeReplica> replicas = new Dictionary<uint, NetcodeReplica>();
         internal bool AttachReplica(uint id, NetcodeReplica replica) {
-            if(replicas.TryGetValue(id,out var other) && other && other!=replica) return false;
+            if(handle==IntPtr.Zero || (replicas.TryGetValue(id,out var other) && other && other!=replica)) return false;
             replicas[id]=replica;
             return true;
         }

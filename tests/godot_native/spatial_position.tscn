@@ -3,7 +3,7 @@
 [ext_resource type="Script" path="res://spatial_position.gd" id="1"]
 
 [sub_resource type="NetcodeReplicationConfig" id="config"]
-properties = Array[NodePath]([NodePath(":position_xz"), NodePath(":value")])
+properties = Array[NodePath]([NodePath(":position_xz"), NodePath(":value"), NodePath(":slow_value")])
 apply_proxy_changes_only = true
 
 [node name="SpatialPosition" type="Node"]

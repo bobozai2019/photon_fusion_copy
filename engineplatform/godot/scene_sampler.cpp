@@ -28,8 +28,26 @@ bool header(PackedByteArray& bytes, Variant::Type type, int64_t key, int64_t ite
 }
 
 void NetcodeSceneSampler::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("configure_intervals", "object", "frame", "default_frames", "overrides"),
+                         &NetcodeSceneSampler::configure_intervals);
+    ClassDB::bind_method(D_METHOD("take_due_fields", "frame"), &NetcodeSceneSampler::take_due_fields);
     ClassDB::bind_method(D_METHOD("configure", "members", "kinds", "capacities"), &NetcodeSceneSampler::configure);
     ClassDB::bind_method(D_METHOD("sample", "root", "encode_collection"), &NetcodeSceneSampler::sample);
+}
+
+bool NetcodeSceneSampler::configure_intervals(int64_t object, int64_t frame, int default_frames,
+                                             const PackedInt32Array& overrides) {
+    if (object <= 0 || object > UINT32_MAX || frame < 0 || default_frames < 1 || overrides.size() > 64) return false;
+    std::vector<uint32_t> intervals;
+    for (auto interval : overrides) {
+        if (interval < 0) return false;
+        intervals.push_back(interval);
+    }
+    return schedule_.configure(static_cast<netcode::ObjectId>(object), frame, default_frames, intervals);
+}
+
+int64_t NetcodeSceneSampler::take_due_fields(int64_t frame) {
+    return frame < 0 ? 0 : static_cast<int64_t>(schedule_.take_due(frame));
 }
 
 bool NetcodeSceneSampler::configure(const TypedArray<StringName>& members, const PackedByteArray& kinds,

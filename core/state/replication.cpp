@@ -25,6 +25,15 @@ Tick progress_at(const std::map<ObjectId, Tick>& progress, ObjectId id)
     return it == progress.end() ? 0 : it->second;
 }
 
+bool matches_values(const Schema& schema, const Values& values)
+{
+    return schema.fields.size() == values.size() &&
+        std::equal(schema.fields.begin(), schema.fields.end(), values.begin(), [](Field f, const Value& v) {
+            return valid_value(f, v);
+        });
+}
+}
+
 bool update_period_elapsed(ObjectId id, Tick now, Tick last_sent, std::uint16_t divisor)
 {
     // Spread even and odd object cohorts as well as consecutive IDs.
@@ -34,15 +43,6 @@ bool update_period_elapsed(ObjectId id, Tick now, Tick last_sent, std::uint16_t 
     const auto since_boundary = offset >= phase ? offset - phase : offset + divisor - phase;
     // A skipped send step can still publish in the new object's period.
     return now - last_sent > since_boundary;
-}
-
-bool matches_values(const Schema& schema, const Values& values)
-{
-    return schema.fields.size() == values.size() &&
-        std::equal(schema.fields.begin(), schema.fields.end(), values.begin(), [](Field f, const Value& v) {
-            return valid_value(f, v);
-        });
-}
 }
 
 std::uint32_t schema_fingerprint(const Schema& schema)
@@ -375,6 +375,14 @@ bool AuthorityState::subscribe_rates(Peer peer, InterestKind kind, std::map<std:
         current = std::move(keys);
         if (!same_keys) refresh(it->second);
     }
+    return true;
+}
+
+bool AuthorityState::set_send_divisor(ObjectId id, std::uint16_t divisor)
+{
+    const auto it = entries_.find(id);
+    if (!divisor || it == entries_.end() || it->second.removed) return false;
+    it->second.distribution.send_divisor = divisor;
     return true;
 }
 

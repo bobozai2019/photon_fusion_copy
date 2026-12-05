@@ -115,11 +115,70 @@ void test_low_rate_cadence()
     for (Tick tick = 14; tick <= 17; ++tick) deliver_tick(tick);
     for (const auto& [id, object] : guest.objects())
         check(id % 2 == 0 && object.values == Values{int32_t(13)}, "low-rate final state did not converge");
+
+    check(host.set_send_divisor(2, 8), "change one live object's snapshot interval");
+    unsigned offers = 0;
+    // Start counting at the next full eight-step period.
+    for (Tick tick = 18; tick <= 41; ++tick) {
+        check(host.capture(2, {int32_t(tick)}, tick), "capture every tick under an object rate limit");
+        const auto sent = deliver_tick(tick);
+        if (tick >= 26) offers += static_cast<unsigned>(sent.size());
+    }
+    check(offers == 2, "stricter object interval applies across sixteen observer send steps");
+    deliver_tick(49);
+    check(guest.objects().at(2).values == Values{int32_t(41)}, "last pending observer delta converges");
 }
+}
+
+static void test_field_sampling()
+{
+    std::istringstream input("schema 7 1 Actor sync_interval_frames=4\nint 1 . hp\n"
+                             "vec2 2 . position sync_interval_frames=1\n"
+                             "string 3 . name 16 sync_interval_frames=6\n"
+                             "transform2 4 Child sync_interval_frames=0\n");
+    const ReplicationLayout layout(input);
+    std::istringstream original("schema 7 1 Actor\nint 1 . hp\nvec2 2 . position\nstring 3 . name 16\ntransform2 4 Child\n");
+    const ReplicationLayout legacy(original);
+    auto defaults = legacy.sampling_schedule(7, 2, 0);
+    check(defaults.take_due(0) == 255 && defaults.take_due(1) == 255 &&
+          legacy.schemas().get(7)->wire_fingerprint == layout.schemas().get(7)->wire_fingerprint,
+          "old layouts default to every frame and cadence does not affect wire identity");
+    const auto& fields = layout.bindings(7);
+    check(fields.size() == 8 && fields[0].sync_interval_frames == 0 && fields[1].sync_interval_frames == 1 &&
+          fields[2].sync_interval_frames == 6 && fields.back().sync_interval_frames == 0, "binding intervals");
+    auto schedule = layout.sampling_schedule(7, 2, 0);
+    auto other = layout.sampling_schedule(7, 3, 0);
+    check(schedule.take_due(0) == 2 && schedule.take_due(1) == 2 && schedule.take_due(2) == 255 &&
+          other.take_due(2) == 2 && other.take_due(3) == 255, "group masks and object phases");
+    check(schedule.take_due(100) == 255 && schedule.take_due(100) == 0 && schedule.take_due(101) == 2 &&
+          schedule.take_due(104) == 251 && schedule.take_due(106) == 6, "skip overdue samples without replay");
+    check(schedule.configure(1, 0, 1, std::vector<std::uint32_t>(64)) && schedule.take_due(0) == UINT64_MAX,
+          "all 64 fields can inherit every frame");
+    check(schedule.configure(2, 0, 6, {0}), "configure tick-gated field");
+    schedule.set_tick_interval(2);
+    check(!schedule.take_due(1, 0) && schedule.take_due(2, 0) == 1 &&
+          !schedule.take_due(8, 1) && schedule.take_due(9, 2) == 1, "only a nonempty sample consumes a tick, including tick zero");
+    check(schedule.configure(2, 10, 1, {0}, false) && !schedule.take_due(10, 3) && schedule.take_due(11, 4) == 1,
+          "editing field intervals keeps the active object tick gate");
+    check(schedule.configure(2, 11, 1, {0}) && schedule.take_due(11, 4) == 1,
+          "a new binding starts with a fresh tick gate");
+    schedule.set_tick_interval(6);
+    check(!schedule.take_due(12, 4) && !schedule.take_due(13, 9) && schedule.take_due(14, 10) == 1,
+          "increasing a live tick interval keeps the last sample");
+    schedule.set_tick_interval(3);
+    check(!schedule.take_due(15, 12) && schedule.take_due(16, 13) == 1,
+          "decreasing a live tick interval uses elapsed ticks");
+    for (auto option : {"-1", "3x", "4294967296", "2 other"}) {
+        std::istringstream invalid(std::string("schema 1 1 S\nint 1 . hp sync_interval_frames=") + option);
+        bool rejected = false;
+        try { ReplicationLayout bad(invalid); } catch (const std::runtime_error&) { rejected = true; }
+        check(rejected, "invalid interval accepted");
+    }
 }
 
 int main()
 {
+    test_field_sampling();
     std::istringstream config("schema 7 1 Inventory\nint 1 . count\nstring 2 . name 16\nint_array 3 . ids 8\n");
     ReplicationLayout inventory(config);
     check(inventory.schemas().valid(7, {std::int32_t(9), std::string("Bag"), IntArray{11, 12}}) &&
